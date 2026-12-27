@@ -168,12 +168,14 @@ class SimCamera(ThreadingHTTPServer):
     daemon_threads = True
 
     def __init__(self, port=0, lights=10 ** 6, size=(64, 48), rate=20.0,
-                 refuse_mode_a=False, vanish_at=0, vanish_for=6, break_download=False):
+                 refuse_mode_a=False, vanish_at=0, vanish_for=6, break_download=False,
+                 autofocus=False):
         super().__init__(("127.0.0.1", port), Handler)
         self.lights, self.size, self.rate = lights, size, rate
         self.refuse_mode_a = refuse_mode_a     # as it might with the dial on M
         self.vanish_at, self.vanish_for = vanish_at, vanish_for    # drop the link after this frame
         self.break_download = break_download   # drop the link halfway through the first download
+        self.autofocus = autofocus             # won't shoot with the lens cap on
         self.asked = []                        # every request: path and query
         self.shots = []                        # (file name, kind, {setting: value})
         self.sent = []                         # (file name, was the shutter open)
@@ -209,17 +211,20 @@ class SimCamera(ThreadingHTTPServer):
     def kinds(self):
         return [kind for _, kind, _ in self.shots]
 
+    def aimed(self):
+        """What the next picture will be, and how many seconds it takes."""
+        speed = self.settings["shutspeedvalue"][0]
+        if self.settings["takemode"][0] == "A":
+            return "flats", 0.05
+        if not speed.endswith('"'):
+            return "bias", 0.01
+        return "lights" if self.long < self.lights else "darks", float(speed[:-1])
+
     def shoot(self):
         """Take a picture. Returns False if the link should drop instead of answering."""
         now = {name: s[0] for name, s in self.settings.items()}
-        speed = now["shutspeedvalue"]
-        if now["takemode"] == "A":
-            kind, seconds = "flats", 0.05
-        elif not speed.endswith('"'):
-            kind, seconds = "bias", 0.01
-        else:
-            self.long += 1
-            kind, seconds = "lights" if self.long <= self.lights else "darks", float(speed[:-1])
+        kind, seconds = self.aimed()
+        self.long += kind in ("lights", "darks")
         self.exposing = True
         time.sleep(seconds)
         self.exposing = False
@@ -313,6 +318,8 @@ class Handler(BaseHTTPRequestHandler):
             if cam.mode != "rec" or not cam.view:
                 return self.refuse(1004)
             with cam.button:
+                if cam.autofocus and cam.aimed()[0] in ("darks", "bias"):
+                    return self.answer("<response><affocus>ng</affocus></response>")
                 answered = cam.shoot()
             return self.answer("<response><take>ok</take></response>") if answered else None
         if path == "/get_imglist.cgi":

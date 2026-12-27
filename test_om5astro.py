@@ -229,6 +229,38 @@ class Trouble(Case):
         self.assertEqual(list(self.photos.glob("*/*/*.part")), [])
         self.check_files(self.session())
 
+    def test_autofocus_left_on(self):
+        self.camera(lights=1, autofocus=True)
+        said = []
+        job = self.start("run", "--seconds", 1, "--frames", 1, "--darks", 2, *QUICK)
+        job.stdin.write("\n\n")
+        job.stdin.flush()
+        for line in job.stdout:
+            said.append(line)
+            if "couldn't focus" in line and self.cam.autofocus:
+                self.assertEqual(self.cam.kinds(), ["lights"])
+                self.cam.autofocus = False     # switched off, set to manual focus, and switched on again
+                self.cam.mode, self.cam.view, self.cam.back = "play", False, time.monotonic() + 4
+                job.stdin.write("\n")
+                job.stdin.flush()
+        job.stdin.close()
+        code = job.wait(60)
+        job.stdout.close()
+        said = "".join(said)
+        self.assertNotIn("Traceback", said)
+        self.assertEqual(code, 0, said)
+        self.assertEqual(said.count("couldn't focus"), 1, said)
+        self.assertEqual(self.cam.kinds(), ["lights", "darks", "darks"])
+        self.check_files(self.session())
+
+    def test_autofocus_with_nobody_there(self):
+        self.camera(lights=0, autofocus=True)
+        self.assertIn("Switch it to manual focus", self.astro("shoot", "--seconds", 1, "--frames", 2, *QUICK, code=1))
+        self.shutter = ""
+        shutil.rmtree(self.photos)
+        self.assertIn("Switch it to manual focus", self.astro("trial", code=1))
+        self.assertEqual(self.cam.shots, [])
+
     def test_flats_refused_then_skipped(self):
         self.camera(lights=1, refuse_mode_a=True)
         said = self.astro("run", "--seconds", 1, "--frames", 1, "--flats", 2, "--bias", 1, *QUICK,

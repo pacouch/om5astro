@@ -170,6 +170,10 @@ class Refused(CameraError):
     """The camera answered, but said no. Nothing happened, so it is safe to ask again."""
 
 
+class NoFocus(CameraError):
+    """The camera is on autofocus and found nothing to focus on, as with the lens cap on."""
+
+
 def last_speed():
     """MB/s from the last downloads, or a cautious guess if there haven't been any."""
     try:
@@ -368,7 +372,7 @@ class Camera:
         reply = self.request(f"/exec_takemotion.cgi?com={command}",
                              timeout=seconds * 2 + 40, tries=1).decode("latin-1")
         if tag("affocus", reply) == "ng":
-            raise CameraError("the camera could not focus. Switch it to manual focus.")
+            raise NoFocus("the camera could not focus. Switch it to manual focus.")
         if tag("take", reply) not in ("", "ok"):
             raise Refused(f"the camera did not shoot: {' '.join(reply.split())[:160]}")
         if command == "newstarttake":
@@ -867,9 +871,9 @@ def find_method(cam):
         except Refused as e:
             print(f"  {name}: no ({str(e).split('HTTP ')[-1]})")
             continue
+        except NoFocus:
+            raise
         except CameraError as e:
-            if "focus" in str(e):
-                raise
             print(f"  {name}: no reply ({e})")
             cam.wait_until_ready(60)
             continue
@@ -1051,6 +1055,21 @@ def ask(prompt):
         raise CameraError("nobody there to answer") from None
 
 
+def wait_for_focus(problem, kind):
+    """Give the chance to switch to manual focus, which can't be seen or changed over Wi-Fi."""
+    print("\nThe camera couldn't focus, so it is on autofocus. Switch it to manual focus.\n"
+          "If you have to turn it off and on to do that, rejoin its Wi-Fi afterwards.")
+    if kind == "lights":
+        print("Then focus on the stars by hand.")
+    else:
+        print("The lights may have been refocused between frames too, so check that they are sharp."
+              + (" Leave the lens cap on." if kind != "flats" else ""))
+    try:
+        ask("Press Enter to try again, or Ctrl+C to end this stage: ")
+    except CameraError:                        # nobody there to answer
+        raise problem from None
+
+
 def take(cam, args, ready=False):
     """Shoot one set of frames. Returns the new raws on the card, {path: (size, when)}."""
     kind = args.kind
@@ -1108,6 +1127,10 @@ def take(cam, args, ready=False):
                 refused += 1                   # it may have slipped out of shooting mode
                 if refused > 2:
                     raise
+                steady(cam, lambda: cam.enter_rec(settings, method, quiet=True))
+                continue
+            except NoFocus as e:
+                wait_for_focus(e, kind)
                 steady(cam, lambda: cam.enter_rec(settings, method, quiet=True))
                 continue
             except NoAnswer as e:
