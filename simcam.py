@@ -251,7 +251,7 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(text.encode())
 
     def refuse(self, code):
-        text = f"<error><code>{code}</code></error>"
+        text = f'<?xml version="1.0"?><errorcode>{code}</errorcode>'
         self.send_response(520)
         self.send_header("Content-Length", str(len(text)))
         self.end_headers()
@@ -319,9 +319,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self.refuse(1004)
             with cam.button:
                 if cam.autofocus and cam.aimed()[0] in ("darks", "bias"):
-                    return self.answer("<response><affocus>ng</affocus></response>")
+                    return self.answer("<response><affocus>ng</affocus></response>")     # a guess at the rest
                 answered = cam.shoot()
-            return self.answer("<response><take>ok</take></response>") if answered else None
+            focus = "ok" if cam.autofocus else "none"      # none was seen on the real camera, and ok is expected
+            return self.answer('<?xml version="1.0"?><response><take>ok</take>'
+                               f"<affocus>{focus}</affocus></response>") if answered else None
         if path == "/get_imglist.cgi":
             if cam.mode != "play":
                 return self.refuse(1001)

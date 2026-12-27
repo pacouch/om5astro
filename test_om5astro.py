@@ -233,7 +233,7 @@ class Trouble(Case):
         self.camera(lights=1, autofocus=True)
         said = []
         job = self.start("run", "--seconds", 1, "--frames", 1, "--darks", 2, *QUICK)
-        job.stdin.write("\n\n")
+        job.stdin.write("\nc\n\n")             # carry on with autofocus after the first light
         job.stdin.flush()
         for line in job.stdout:
             said.append(line)
@@ -253,6 +253,32 @@ class Trouble(Case):
         self.assertEqual(self.cam.kinds(), ["lights", "darks", "darks"])
         self.check_files(self.session())
 
+    def test_autofocus_noticed_at_the_first_light(self):
+        """The first light isn't used, even if the script is then killed and the session resumed."""
+        self.camera(lights=4, autofocus=True)
+        job = self.start("run", "--seconds", 1, "--frames", 3, "--darks", 1, *QUICK)
+        job.stdin.write("\n")
+        job.stdin.flush()
+        end = time.monotonic() + 60
+        for line in job.stdout:
+            if "autofocused for that picture" in line:
+                break
+        self.cam.autofocus = False             # switched off, set to manual focus, and switched on again
+        self.cam.mode, self.cam.view, self.cam.back = "play", False, time.monotonic() + 3
+        job.stdin.write("\n")
+        job.stdin.flush()
+        while len(self.cam.shots) < 3 and time.monotonic() < end:
+            time.sleep(0.1)
+        job.kill()
+        job.communicate()
+        time.sleep(2)                          # the camera finishes any picture it had started
+        self.astro("run", "--resume", *QUICK, typed="\n" * 2)
+        self.assertEqual(self.cam.kinds(), ["lights"] * 4 + ["darks"])
+        names = [name for name, _, _ in self.cam.shots]
+        self.assertEqual(sorted(p.name for p in self.session().glob("lights/*")), names[1:4])
+        self.assertEqual(sorted(p.name for p in self.session().glob("darks/*")), names[4:])
+        self.check_manners()
+
     def test_autofocus_with_nobody_there(self):
         self.camera(lights=0, autofocus=True)
         self.assertIn("Switch it to manual focus", self.astro("shoot", "--seconds", 1, "--frames", 2, *QUICK, code=1))
@@ -260,6 +286,13 @@ class Trouble(Case):
         shutil.rmtree(self.photos)
         self.assertIn("Switch it to manual focus", self.astro("trial", code=1))
         self.assertEqual(self.cam.shots, [])
+
+    def test_autofocus_kept_if_nobody_answers(self):
+        self.camera(autofocus=True)
+        said = self.astro("shoot", "--seconds", 1, "--frames", 2, *QUICK)
+        self.assertEqual(said.count("autofocused for that picture"), 1, said)
+        self.assertIn("carrying on with autofocus", said)
+        self.check_files(self.session())
 
     def test_flats_refused_then_skipped(self):
         self.camera(lights=1, refuse_mode_a=True)
@@ -447,7 +480,7 @@ def main():
         sys.exit("No test has that in its name")
     # Most of the time goes on waiting for the camera, so several can share a small computer.
     # The slowest go first, so that none is left running alone at the end.
-    slow = ("test_run", "test_preview", "test_resume", "test_stack")
+    slow = ("test_run", "test_preview", "test_resume", "test_autofocus_noticed", "test_autofocus_left", "test_stack")
     tests.sort(key=lambda t: next((i for i, s in enumerate(slow) if s in t.id()), len(slow)))
     began, problems, skipped = time.monotonic(), 0, 0
 
@@ -456,7 +489,7 @@ def main():
         test.run(result)
         return test, result, time.monotonic() - start
 
-    with ThreadPoolExecutor(6) as pool:
+    with ThreadPoolExecutor(8) as pool:
         for test, result, took in pool.map(go, tests):
             name = test.id().split(".", 1)[1]
             bad = result.failures + result.errors

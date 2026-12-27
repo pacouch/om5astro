@@ -362,12 +362,13 @@ class Camera:
                 return
 
     def fire(self, method, seconds):
+        """Take a picture. Returns True if the camera autofocused for it."""
         command = method.removesuffix("+view")
         if command == "push":
             self.request("/exec_shutter.cgi?com=1st2ndpush", timeout=90, tries=1)
             time.sleep(1)
             self.request("/exec_shutter.cgi?com=2nd1strelease", timeout=90)
-            return
+            return False
         # The answer may only come once the exposure is over.
         reply = self.request(f"/exec_takemotion.cgi?com={command}",
                              timeout=seconds * 2 + 40, tries=1).decode("latin-1")
@@ -380,6 +381,7 @@ class Camera:
                 self.request("/exec_takemotion.cgi?com=newstoptake", timeout=30)
             except Refused:
                 pass                           # not needed for single shots on some bodies
+        return tag("affocus", reply) not in ("", "none")       # the OM-5 says none on manual focus
 
     def fire_when_free(self, method, seconds):
         """The camera says no while it is still saving the last frame, so ask again."""
@@ -1013,12 +1015,15 @@ def cmd_speed(cam, args):
 
 
 def expose(cam, method, args, frame, courier):
-    """Take one picture, sending earlier ones to the phone while the shutter is open."""
-    problem = []
+    """Take one picture, sending earlier ones to the phone while the shutter is open.
+
+    Returns True if the camera autofocused for it.
+    """
+    problem, focused = [], []
 
     def shoot():
         try:
-            cam.fire_when_free(method, args.seconds)
+            focused.append(cam.fire_when_free(method, args.seconds))
         except CameraError as e:
             problem.append(e)
 
@@ -1038,6 +1043,7 @@ def expose(cam, method, args, frame, courier):
     # The camera times the exposure itself; we only wait for it to end.
     time.sleep(max(0.0, frame - (time.monotonic() - max(began, cam.asked))))
     cam.wait_until_ready()
+    return focused[0]
 
 
 def ask(prompt):
@@ -1068,6 +1074,20 @@ def wait_for_focus(problem, kind):
         ask("Press Enter to try again, or Ctrl+C to end this stage: ")
     except CameraError:                        # nobody there to answer
         raise problem from None
+
+
+def keep_autofocus():
+    """The first light was autofocused. Returns True to carry on like that, or False to start again."""
+    print("\nThe camera autofocused for that picture, and would do so before every one. Switch it to manual\n"
+          "focus, then focus on the stars by hand. That first picture won't be used.\n"
+          "If you have to turn it off and on to do that, rejoin its Wi-Fi afterwards.")
+    try:
+        while (answer := ask("Press Enter to start the lights again, or c to carry on with autofocus: ")) not in ("", "c"):
+            pass
+    except CameraError:                        # nobody there, and autofocused lights are better than none
+        print("\nNobody answered, so carrying on with autofocus")
+        return True
+    return answer == "c"
 
 
 def take(cam, args, ready=False):
@@ -1121,7 +1141,7 @@ def take(cam, args, ready=False):
     try:
         while n < args.frames:
             try:
-                expose(cam, method, args, frame, courier)
+                focused = expose(cam, method, args, frame, courier)
                 refused = 0
             except Refused:
                 refused += 1                   # it may have slipped out of shooting mode
@@ -1147,10 +1167,18 @@ def take(cam, args, ready=False):
             if n == 1:
                 # The camera can say OK without taking a picture, so look for the file.
                 time.sleep(2)
-                new = sorted(set(steady(cam, look)) - set(before))
+                card = steady(cam, look)
+                new = sorted(set(card) - set(before))
                 if not new:
                     raise CameraError("the first frame made no raw file. Check manual focus, "
                                       "RAW quality and that the card isn't full.")
+                if focused and kind == "lights" and not keep_autofocus():
+                    # Count from here instead, so that picture stays on the card but isn't one of ours.
+                    before, n = card, 0
+                    run["after"] = max((when, path) for path, (_, when) in card.items())
+                    write_run(args.folder, run)
+                    steady(cam, lambda: cam.enter_rec(settings, method, quiet=True))
+                    continue
                 if courier:
                     courier.finished(new[-1])
                 if args.frames > 1:
