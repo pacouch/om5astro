@@ -45,12 +45,18 @@ class Case(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="om5astro-test-")).resolve()
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
-        self.app, self.home, self.photos = self.tmp / "app", self.tmp / "home", self.tmp / "siril"
-        for folder in (self.app, self.home):
+        self.app, self.home, self.photos = self.tmp / "app", self.tmp / "home", self.tmp / "om5astro"
+        self.here = self.tmp / "here"          # where the script is started from
+        for folder in (self.app, self.home, self.here):
             folder.mkdir()
-        shutil.copy(SCRIPT, self.app)          # it keeps small files beside itself
-        (self.app / "om5astro-shutter.txt").write_text("starttake+view")
+        shutil.copy(SCRIPT, self.app)
+        self.shutter = "starttake+view"        # as if trial had been run, or "" if not
         self.cam = None
+
+    def tearDown(self):
+        """The script may be in a Git folder, so it must leave nothing beside itself or where it was started."""
+        self.assertEqual([p.name for p in self.app.iterdir()], [SCRIPT.name], "files were left beside the script")
+        self.assertEqual(list(self.here.iterdir()), [], "files were left where it was started")
 
     def camera(self, **how):
         self.cam = simcam.SimCamera(**how)
@@ -59,9 +65,12 @@ class Case(unittest.TestCase):
 
     def start(self, *words):
         address = self.cam.address if self.cam else "127.0.0.1:9"
+        if self.shutter and (self.photos.exists() or not self.photos.is_symlink()):
+            self.photos.mkdir(exist_ok=True)
+            (self.photos / "om5astro-shutter.txt").write_text(self.shutter)
         return subprocess.Popen(
             [sys.executable, "-B", "-u", "-c", START, str(self.app), str(self.photos), "--camera", address,
-             *map(str, words)], cwd=self.tmp, env={**os.environ, "HOME": str(self.home), "XDG_CONFIG_HOME": ""},
+             *map(str, words)], cwd=self.here, env={**os.environ, "HOME": str(self.home), "XDG_CONFIG_HOME": ""},
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
 
     def astro(self, *words, typed="", code=0):
@@ -101,14 +110,14 @@ class Shooting(Case):
     def test_probe_changes_nothing(self):
         self.camera()
         self.assertIn("Looks usable", self.astro("probe"))
+        self.assertIn("OM-5", (self.photos / "probe_raw.txt").read_text())
         self.assertEqual((self.cam.changed, self.cam.shots), ([], []))
 
     def test_trial_finds_the_shutter(self):
         self.camera()
-        memory = self.app / "om5astro-shutter.txt"
-        memory.unlink()
+        self.shutter = ""                      # and there is no photo folder yet, either
         self.astro("trial")
-        self.assertEqual(memory.read_text(), "starttake+view")
+        self.assertEqual((self.photos / "om5astro-shutter.txt").read_text(), "starttake+view")
         self.assertEqual(len(self.cam.shots), 1)
 
     def test_run_takes_every_kind_with_its_settings(self):
@@ -167,7 +176,7 @@ class Shooting(Case):
 class Trouble(Case):
     def test_card_out(self):
         self.camera()
-        self.photos.symlink_to(self.tmp / "no-card" / "siril")
+        self.photos.symlink_to(self.tmp / "no-card" / "om5astro")
         for words in (["shoot", "--seconds", 1, "--frames", 2], ["run", "--preset", "untracked"],
                       ["setup", "--preset", "untracked"], ["fetch", "--last", 1], ["stack"], ["where"],
                       ["sessions"], ["presets"]):
@@ -177,6 +186,29 @@ class Trouble(Case):
         other = self.tmp / "elsewhere"         # --out doesn't use the card
         other.mkdir()
         self.assertNotIn("SD card", self.astro("stack", "--out", other, code=1))
+
+    def test_photos_still_in_the_old_folder(self):
+        self.camera()
+        old = self.photos.with_name("siril")
+        for self.shutter in ("", "starttake+view"):    # without a new folder, then with one already begun
+            shutil.rmtree(self.photos, ignore_errors=True)
+            shutil.rmtree(old, ignore_errors=True)
+            (old / "2026-01-02_2200_mine" / "lights").mkdir(parents=True)
+            (old / "presets.txt").write_text("[mine]\nseconds = 8\n")
+            for words in (["trial"], ["sessions"], ["shoot", "--preset", "mine", "--frames", 1]):
+                said = self.astro(*words, code=1)
+                self.assertIn("still in", said)
+            subprocess.run(re.search(r"^  (mv .*)$", said, re.M)[1], shell=True, check=True)
+            self.assertIn("2026-01-02_2200_mine", self.astro("sessions"))
+            self.assertIn("mine: 8s", self.astro("presets"))
+        self.assertEqual(self.cam.asked, [])
+
+    def test_siril_folder_of_your_own_is_left_alone(self):
+        own = self.photos.with_name("siril")
+        (own / "images").mkdir(parents=True)
+        self.assertIn("No sessions yet", self.astro("sessions"))
+        self.astro("presets")
+        self.assertEqual([p.name for p in own.iterdir()], ["images"])
 
     def test_link_lost_during_a_frame(self):
         self.camera(vanish_at=2)

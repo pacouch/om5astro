@@ -32,16 +32,16 @@ to say you're ready before each, and downloads them all at the end.
 says where the camera is pointing if astrometry.net is installed beside Siril.
 --stack does the full one at the end. Siril can be in Termux's Ubuntu (proot-distro).
 
-Everything is kept in /sdcard/siril on a phone, or in a siril folder in your home folder
+Everything is kept in /sdcard/om5astro on a phone, or in an om5astro folder in your home folder
 on a computer. Moving that folder between the two moves your presets and sessions.
 
-Each "run" or "shoot" starts a dated folder such as siril/2026-12-26_2224_orion, with
+Each "run" or "shoot" starts a dated folder such as om5astro/2026-12-26_2224_orion, with
 lights, darks, flats and bias inside. --darks, --flats, --bias, --add, fetch and stack use the latest one.
 
 Uses the camera's own phone-app Wi-Fi link (HTTP at 192.168.0.10). Needs only
 Python 3, plus siril-cli for stacking. It never deletes anything from the card.
 
-Presets are kept in siril/presets.txt, which you can edit. "presets" lists them.
+Presets are kept in om5astro/presets.txt, which you can edit. "presets" lists them.
 Anything you add (--seconds, --iso, --aperture, --frames) overrides the preset.
 
 The script sets mode M, single shot, shutter, ISO and aperture. Set these on the
@@ -58,6 +58,7 @@ import http.client
 import json
 import os
 import re
+import shlex
 import shutil
 import signal
 import socket
@@ -69,16 +70,36 @@ from pathlib import Path
 
 PHONE = Path("/sdcard").is_dir()               # Termux, or Ubuntu inside it
 DEVICE = "phone" if PHONE else "computer"
-DEFAULT_OUT = "/sdcard/siril" if PHONE else str(Path.home() / "siril")
+DEFAULT_OUT = "/sdcard/om5astro" if PHONE else str(Path.home() / "om5astro")     # the photo folder
+OLD_NAME = "siril"                             # what the photo folder used to be called
 RAW = ".ORF"
 
 
-# The shutter method that worked, kept beside this script so Termux and Ubuntu share it.
-MEMORY = Path(__file__).resolve().with_name("om5astro-shutter.txt")
-SPEED = Path(__file__).resolve().with_name("om5astro-speed.txt")    # and the last download speed
+# Small files of the script's own. They go in the photo folder, as the script may be in a Git one.
+MEMORY = "om5astro-shutter.txt"                # the shutter method that worked
+SPEED = "om5astro-speed.txt"                   # the last download speed
 
 
-PRESETS_FILE = "presets.txt"                   # in the siril folder, made on first use
+def recall(name):
+    """What is in one of the script's own files, or ''."""
+    try:
+        return (Path(DEFAULT_OUT) / name).read_text().strip()
+    except (OSError, ValueError):
+        return ""
+
+
+def keep(name, text):
+    """Write one of the script's own files. Returns where it went, or None if it couldn't."""
+    path = Path(DEFAULT_OUT) / name
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        return path
+    except OSError:
+        return None
+
+
+PRESETS_FILE = "presets.txt"                   # in the photo folder, made on first use
 STARTER_PRESETS = """\
 # Presets for om5astro.py. Change these, or copy a block to make your own.
 #
@@ -152,8 +173,8 @@ class Refused(CameraError):
 def last_speed():
     """MB/s from the last downloads, or a cautious guess if there haven't been any."""
     try:
-        return min(max(float(SPEED.read_text()), 0.1), 50.0)
-    except (OSError, ValueError):
+        return min(max(float(recall(SPEED)), 0.1), 50.0)
+    except ValueError:
         return 0.45
 
 
@@ -478,10 +499,7 @@ class Camera:
     def learn(self, megabytes, seconds):
         """Remember how fast the link is, leaning on the newest downloads."""
         self.rate = (self.rate + megabytes / seconds) / 2
-        try:
-            SPEED.write_text(f"{self.rate:.2f}\n")
-        except OSError:
-            pass
+        keep(SPEED, f"{self.rate:.2f}\n")
 
     def grab(self, path, folder):
         """Fetch one file while the shutter is open. Tries once. Returns done, missing or failed."""
@@ -583,15 +601,33 @@ def shutter_methods(command_list):
 # ---- sessions --------------------------------------------------------------
 
 def check_storage():
-    """Stop at once if the siril folder is a link to a card that isn't there."""
+    """Stop at once if the photo folder is a link to a card that isn't there."""
     root = Path(DEFAULT_OUT)
     if root.is_symlink() and not root.exists():
         raise CameraError(f"{root} is a link to {os.readlink(root)}, which isn't there. Is the SD card in?")
 
 
-def all_sessions():
-    """Every session folder, oldest first. The names start with the date and time."""
+def check_moved():
+    """Stop if everything is still in the folder's old name, rather than look empty."""
     root = Path(DEFAULT_OUT)
+    old = root.with_name(OLD_NAME)
+
+    def used(place):
+        return (place / PRESETS_FILE).exists() or bool(all_sessions(place))
+
+    if used(root) or not used(old):
+        return
+    a, b = shlex.quote(str(old)), shlex.quote(str(root))
+    message = (f"your presets and sessions are still in {old}, but that folder is now called {root.name}.\n"
+               f"To move them:\n  " + (f"mv {a}/* {b}/" if root.exists() else f"mv {a} {b}"))
+    if Path(__file__).resolve().parent == old.resolve():
+        message += f"\nThis script is in there too, so change your astro shortcut to {root}/{Path(__file__).name}"
+    raise CameraError(message)
+
+
+def all_sessions(root=None):
+    """Every session folder, oldest first. The names start with the date and time."""
+    root = Path(root or DEFAULT_OUT)
     return sorted(p for p in root.glob("*") if p.is_dir()
                   and re.match(r"\d{4}-\d\d-\d\d_\d{4}", p.name)) if root.exists() else []
 
@@ -805,11 +841,8 @@ def cmd_probe(cam, args):
     step("command list", commands)
     step("settings", settings)
     step("card", card)
-    try:
-        Path("probe_raw.txt").write_text("\n".join(raw))
-        print("  full replies saved to probe_raw.txt")
-    except OSError as e:
-        print(f"  could not save probe_raw.txt ({e})")
+    saved = keep("probe_raw.txt", "\n".join(raw))
+    print(f"  full replies saved to {saved}" if saved else f"  could not save the full replies in {DEFAULT_OUT}")
     print("\nLooks usable. Next: trial" if not failed
           else f"\nProblems with: {', '.join(failed)}")
 
@@ -846,10 +879,8 @@ def find_method(cam):
         print(f"  {name}: WORKS ({', '.join(sorted(p.rsplit('/', 1)[1] for p in new))})")
         if not any(p.upper().endswith(RAW) for p in new):
             raise CameraError("it took a JPEG only. Set the camera to RAW, then run this again.")
-        try:
-            MEMORY.write_text(method)
-        except OSError:
-            pass
+        if not keep(MEMORY, method):
+            print(f"  could not save that in {DEFAULT_OUT}, so it will have to be found again next time")
         return method
     raise CameraError("none of the known ways took a picture. "
                       "Check it is on manual focus with the card in, and send this output.")
@@ -1024,7 +1055,7 @@ def take(cam, args, ready=False):
     """Shoot one set of frames. Returns the new raws on the card, {path: (size, when)}."""
     kind = args.kind
     out = args.folder / kind
-    method = MEMORY.read_text().strip() if MEMORY.exists() else find_method(cam)
+    method = recall(MEMORY) or find_method(cam)
     settings = exposure(args)
 
     def look():
@@ -1598,8 +1629,11 @@ def main():
     if args.cmd == "run" and args.session:
         args.resume = True
     try:
-        if args.cmd not in ("probe", "link", "speed", "trial") and not getattr(args, "out", None):
-            check_storage()
+        if not getattr(args, "out", None):
+            if args.cmd not in ("probe", "link", "speed", "trial"):
+                check_storage()
+            if args.cmd != "link":             # the only one that never uses the photo folder
+                check_moved()
         if hasattr(args, "session"):
             args.folder = choose_session(args)
         presets = load_presets() if args.cmd in ("run", "shoot", "setup") else {}
