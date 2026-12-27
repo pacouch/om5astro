@@ -1,0 +1,13 @@
+# Python
+__pycache__/
+*.pyc
+
+# Photos and stacks, if a session is ever saved in here
+*.ORF
+*.orf
+*.fit
+*.fits
+*.seq
+
+# Editor settings
+.vscode/

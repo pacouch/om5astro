@@ -1,0 +1,1687 @@
+#!/usr/bin/env python3
+"""
+om5astro.py - shoot, download and stack star frames from an OM SYSTEM OM-5 over Wi-Fi.
+
+  python3 om5astro.py probe
+  python3 om5astro.py link
+  python3 om5astro.py speed
+  python3 om5astro.py trial
+  python3 om5astro.py setup --preset untracked
+  python3 om5astro.py run --preset tracked300 --name orion    (the whole session)
+  python3 om5astro.py run --preset tracked300 --preview --stack
+  python3 om5astro.py run --resume                      (carry on after a stop)
+  python3 om5astro.py shoot --preset tracked300 --frames 20 --name orion
+  python3 om5astro.py shoot --frames 10 --darks         (same session and settings)
+  python3 om5astro.py shoot --flats                     (same session and aperture)
+  python3 om5astro.py shoot --bias                      (needed once, then reused)
+  python3 om5astro.py shoot --preset tracked300 --frames 20 --add   (more of the same)
+  python3 om5astro.py sessions
+  python3 om5astro.py presets
+  python3 om5astro.py shoot --preset tracked12 --frames 20 --live
+  python3 om5astro.py shoot --preset tracked300 --frames 20 --wait
+  python3 om5astro.py shoot --seconds 8 --iso 1600 --aperture 2.0 --frames 20
+  python3 om5astro.py fetch --last 5
+  python3 om5astro.py stack                             (the latest session)
+  python3 om5astro.py stack --session orion
+  python3 om5astro.py where                             (RA and Dec of the latest session)
+
+"run" takes the lights, darks, bias and flats that the preset asks for, waiting for you
+to say you're ready before each, and downloads them all at the end.
+
+--preview keeps a rough stack of the lights so far in live.jpg, in the session's folder, and
+says where the camera is pointing if astrometry.net is installed beside Siril.
+--stack does the full one at the end. Siril can be in Termux's Ubuntu (proot-distro).
+
+Everything is kept in /sdcard/siril on a phone, or in a siril folder in your home folder
+on a computer. Moving that folder between the two moves your presets and sessions.
+
+Each "run" or "shoot" starts a dated folder such as siril/2026-12-26_2224_orion, with
+lights, darks, flats and bias inside. --darks, --flats, --bias, --add, fetch and stack use the latest one.
+
+Uses the camera's own phone-app Wi-Fi link (HTTP at 192.168.0.10). Needs only
+Python 3, plus siril-cli for stacking. It never deletes anything from the card.
+
+Presets are kept in siril/presets.txt, which you can edit. "presets" lists them.
+Anything you add (--seconds, --iso, --aperture, --frames) overrides the preset.
+
+The script sets mode M, single shot, shutter, ISO and aperture. Set these on the
+camera yourself: RAW, manual focus, stabiliser off, noise reduction off.
+
+UNOFFICIAL. "probe" only looks. "trial" takes a 1-second picture, trying each
+known way of releasing the shutter until one works, and remembers it.
+"""
+import argparse
+import atexit
+import configparser
+import html
+import http.client
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+PHONE = Path("/sdcard").is_dir()               # Termux, or Ubuntu inside it
+DEVICE = "phone" if PHONE else "computer"
+DEFAULT_OUT = "/sdcard/siril" if PHONE else str(Path.home() / "siril")
+RAW = ".ORF"
+
+
+# The shutter method that worked, kept beside this script so Termux and Ubuntu share it.
+MEMORY = Path(__file__).resolve().with_name("om5astro-shutter.txt")
+SPEED = Path(__file__).resolve().with_name("om5astro-speed.txt")    # and the last download speed
+
+
+PRESETS_FILE = "presets.txt"                   # in the siril folder, made on first use
+STARTER_PRESETS = """\
+# Presets for om5astro.py. Change these, or copy a block to make your own.
+#
+# seconds    1 to 60, and one the camera offers (for example 1, 2, 4, 8, 15, 30, 60)
+# iso        for example 200, 800, 1600, 3200
+# aperture   for example 2.8. Leave the line out to use whatever the camera is set to
+# frames     optional: how many to take if you don't say --frames
+# darks      optional: how many darks "run" should take. Leave the line out for none
+# flats      optional: the same for flats
+# bias       optional: the same for bias. Later sessions can reuse these
+# note       optional: a reminder for you
+#
+# Anything typed on the command line wins over what is here.
+# To get the original presets back, delete this file.
+
+[untracked]
+note = 12mm on a tripod
+seconds = 8
+iso = 3200
+aperture = 2.0
+frames = 30
+darks = 10
+flats = 15
+bias = 15
+
+[tracked12]
+note = 12mm on the tracker
+seconds = 60
+iso = 800
+aperture = 2.8
+frames = 20
+darks = 10
+flats = 15
+bias = 15
+
+[tracked300]
+note = 300mm on the tracker
+seconds = 30
+iso = 1600
+aperture = 4.0
+frames = 30
+darks = 10
+flats = 15
+bias = 15
+"""
+FLAT_ISO = 200                                 # for flats, and the bias frames that go with them
+KINDS = ("lights", "darks", "flats", "bias")
+ORDER = ("lights", "darks", "bias", "flats")   # the cap goes on once, and flats can wait for dawn
+GET_READY = {
+    "lights": "Aim at your target and focus by hand, with the lens cap off.",
+    "darks": "Put the lens cap on, without touching the focus.",
+    "bias": "Put the lens cap on, without touching the focus.",
+    "flats": "Without touching the focus or taking the lens off, cover the front with something\n"
+             "plain and evenly lit, such as a white T-shirt facing the sky.",
+}
+BASE = [("takemode", "M", "mode"), ("drivemode", "normal", "drive")]
+
+
+class CameraError(Exception):
+    pass
+
+
+class NoAnswer(CameraError):
+    """Nothing came back, so the link is down or the camera is busy."""
+
+
+class Refused(CameraError):
+    """The camera answered, but said no. Nothing happened, so it is safe to ask again."""
+
+
+def last_speed():
+    """MB/s from the last downloads, or a cautious guess if there haven't been any."""
+    try:
+        return min(max(float(SPEED.read_text()), 0.1), 50.0)
+    except (OSError, ValueError):
+        return 0.45
+
+
+class Camera:
+    def __init__(self, address):
+        host, _, port = address.partition(":")
+        self.host, self.port = host, int(port or 80)
+        self.view = None                       # socket receiving live view, when in use
+        self.asked = 0.0                       # when we last asked for a picture
+        self.rate = last_speed()               # MB/s, updated with every download
+        self.awake = False
+        self.began = time.monotonic()
+        self.home = self.phone_address()       # our own address when we started
+
+    # ---- HTTP ------------------------------------------------------------
+    def request(self, path, body=None, timeout=10, tries=4):
+        """Ask the camera something. Repeats after a missed reply, unless tries=1."""
+        for left in range(tries - 1, -1, -1):
+            try:
+                return self.request_once(path, body, timeout)
+            except NoAnswer:
+                if not left:
+                    raise
+                time.sleep(2)
+
+    def request_once(self, path, body, timeout):
+        headers = {"User-Agent": "OI.Share v2", "Host": self.host, "Connection": "close"}
+        if body is not None:
+            headers["Content-Type"] = "text/xml"
+        conn = http.client.HTTPConnection(self.host, self.port, timeout=timeout)
+        try:
+            conn.request("POST" if body is not None else "GET", path, body, headers)
+            reply = conn.getresponse()
+            data = reply.read()
+        except (OSError, http.client.HTTPException) as e:
+            raise NoAnswer(f"no answer from the camera ({e})") from None
+        finally:
+            conn.close()
+        if reply.status != 200:
+            detail = " ".join(data.decode("latin-1").split())[:160]
+            raise Refused(f"camera refused {path}: HTTP {reply.status} {detail}")
+        return data
+
+    def clock(self):
+        gone = int(time.monotonic() - self.began)
+        return f"{gone // 60}:{gone % 60:02d}"
+
+    def phone_address(self):
+        """The phone's own address on the network that leads to the camera, or ''."""
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.connect((self.host, 9))      # picks a route; sends nothing
+                return s.getsockname()[0]
+        except OSError:
+            return ""
+
+    def keep_awake(self):
+        """Stop either end dozing: hold this device awake, and keep calling the camera."""
+        if self.awake:
+            return
+        self.awake = True
+        if shutil.which("termux-wake-lock"):
+            try:
+                subprocess.run(["termux-wake-lock"], timeout=10, stdin=subprocess.DEVNULL,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except (OSError, subprocess.SubprocessError):
+                pass
+        elif shutil.which("systemd-inhibit") and shutil.which("tail"):
+            try:                               # ends by itself when this script does
+                subprocess.Popen(["systemd-inhibit", "--what=idle:sleep", "--who=om5astro", "--why=shooting",
+                                  "tail", f"--pid={os.getpid()}", "-f", "/dev/null"],
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, start_new_session=True)
+            except OSError:
+                pass
+        if shutil.which("ping"):
+            try:
+                ping = subprocess.Popen(["ping", "-i", "1", self.host], stdin=subprocess.DEVNULL,
+                                        start_new_session=True,     # so Ctrl+C doesn't end it
+                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                atexit.register(ping.kill)
+                time.sleep(0.3)
+                if ping.poll() is None:
+                    return
+            except OSError:
+                pass
+
+        def nudge():
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                while True:
+                    try:
+                        s.sendto(b"-", (self.host, 9))
+                    except OSError:
+                        pass
+                    time.sleep(1)
+        threading.Thread(target=nudge, daemon=True).start()
+
+    def wait_until_ready(self, limit=40):
+        """After an exposure the camera may be busy saving. Wait until it answers."""
+        end = time.monotonic() + limit
+        while True:
+            try:
+                return self.request("/get_connectmode.cgi", timeout=5, tries=1)
+            except CameraError:
+                if time.monotonic() > end:
+                    raise NoAnswer(f"camera did not answer for {limit} seconds") from None
+                time.sleep(1)
+
+    def mode(self, name):
+        path = f"/switch_cammode.cgi?mode={name}"
+        if name == "rec":
+            path += "&lvqty=0320x0240"         # smallest live view, to spare the Wi-Fi
+        for attempt in range(3):
+            try:
+                self.request(path, timeout=20)
+                time.sleep(0.5)
+                return
+            except CameraError:
+                if attempt == 2:
+                    raise
+                time.sleep(2)
+
+    # ---- settings --------------------------------------------------------
+    def properties(self):
+        """{name: (writable, current value, [allowed values])}. Needs rec mode."""
+        return read_properties(self.request("/get_camprop.cgi?com=desc&propname=desclist"))
+
+    def ensure(self, prop, wanted, label, quiet=False):
+        """Set a property if need be, then read it back. Stops rather than shoot wrongly."""
+        props = self.properties()
+        if prop not in props:
+            raise CameraError(f"the camera does not report {label}")
+        writable, current, allowed = props[prop]
+        if current == wanted:
+            if not quiet:
+                print(f"  {label}: {wanted}")
+            return
+        if prop == "takemode" and current not in allowed:
+            print(f"  mode: {current} (a custom mode, left alone)")
+            return
+        if not writable:
+            raise CameraError(f"{label} is {current} and can't be changed over Wi-Fi. "
+                              f"Set it to {wanted} on the camera, then run this again.")
+        if allowed and wanted not in allowed:
+            raise CameraError(f"{label} {wanted} isn't offered. Choices: {' '.join(allowed)}")
+        body = f'<?xml version="1.0"?><set><value>{wanted}</value></set>'
+        self.request(f"/set_camprop.cgi?com=set&propname={prop}", body=body.encode())
+        time.sleep(0.5)
+        now = self.properties()[prop][1]
+        if now != wanted:
+            raise CameraError(f"asked for {label} {wanted} but the camera reports {now}")
+        if not quiet:
+            print(f"  {label}: {wanted} (was {current})")
+
+    # ---- shutter ---------------------------------------------------------
+    def enter_rec(self, settings, method="", quiet=False):
+        """Go to recording mode by way of playback, apply settings, start live view if needed."""
+        self.mode("play")
+        self.mode("rec")
+        for prop, wanted, label in settings:
+            self.ensure(prop, wanted, label, quiet)
+        if method.endswith("+view"):
+            self.start_view()
+
+    def start_view(self):
+        """Some bodies only shoot while sending live view, so accept it and throw it away."""
+        if self.view is None:
+            self.view = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            self.view.bind(("", 0))
+            threading.Thread(target=self.drain, args=(self.view,), daemon=True).start()
+        port = self.view.getsockname()[1]
+        self.request(f"/exec_takemisc.cgi?com=startliveview&port={port:05d}", timeout=20)
+        time.sleep(1.5)
+
+    @staticmethod
+    def drain(sock):
+        while True:
+            try:
+                sock.recv(65535)
+            except OSError:
+                return
+
+    def fire(self, method, seconds):
+        command = method.removesuffix("+view")
+        if command == "push":
+            self.request("/exec_shutter.cgi?com=1st2ndpush", timeout=90, tries=1)
+            time.sleep(1)
+            self.request("/exec_shutter.cgi?com=2nd1strelease", timeout=90)
+            return
+        # The answer may only come once the exposure is over.
+        reply = self.request(f"/exec_takemotion.cgi?com={command}",
+                             timeout=seconds * 2 + 40, tries=1).decode("latin-1")
+        if tag("affocus", reply) == "ng":
+            raise CameraError("the camera could not focus. Switch it to manual focus.")
+        if tag("take", reply) not in ("", "ok"):
+            raise Refused(f"the camera did not shoot: {' '.join(reply.split())[:160]}")
+        if command == "newstarttake":
+            try:
+                self.request("/exec_takemotion.cgi?com=newstoptake", timeout=30)
+            except Refused:
+                pass                           # not needed for single shots on some bodies
+
+    def fire_when_free(self, method, seconds):
+        """The camera says no while it is still saving the last frame, so ask again."""
+        for attempt in range(8):
+            try:
+                self.asked = time.monotonic()
+                return self.fire(method, seconds)
+            except Refused:
+                if attempt == 7:
+                    raise
+                time.sleep(2)
+
+    # ---- card ------------------------------------------------------------
+    def listing(self, folder):
+        try:
+            text = self.request(f"/get_imglist.cgi?DIR={folder}", timeout=60).decode("latin-1")
+        except CameraError as e:
+            if "HTTP 404" in str(e):        # empty folder on some bodies
+                return
+            raise
+        for line in text.splitlines():
+            part = line.strip().split(",")
+            if len(part) >= 6:
+                size, attr, date, clock = (int(x) for x in part[-4:])
+                yield f"{part[0]}/{part[1]}", size, attr, (date, clock)
+
+    def files(self):
+        """{path: (size, (date, time))} for everything on the card. Needs play mode."""
+        found = {}
+        for folder, _, attr, _ in list(self.listing("/DCIM")):
+            if attr & 0x10:
+                for path, size, sub, when in self.listing(folder):
+                    if not sub & 0x10:
+                        found[path] = (size, when)
+        return found
+
+    def raws(self):
+        return {p: v for p, v in self.files().items() if p.upper().endswith(RAW)}
+
+    def stop_view(self):
+        """End live view properly, so it isn't competing with a download."""
+        if self.view is None:
+            return
+        try:
+            self.request("/exec_takemisc.cgi?com=stopliveview", timeout=10)
+        except CameraError:
+            pass
+        self.view.close()
+        self.view = None
+        time.sleep(1)
+
+    def rejoin(self, limit=300, why=""):
+        """The link has gone. Say what we can tell, then give it time to come back."""
+        now = self.phone_address()
+        print(f"  {self.clock()} Lost the camera. {why}")
+        if now == self.home:
+            print(f"    The {DEVICE} still has the same address ({now or 'none'}), so it hasn't changed network.\n"
+                  "    The camera has stopped answering. If it isn't back in a minute, turn it off and on,\n"
+                  "    start its Wi-Fi again and rejoin it.")
+        else:
+            print(f"    The {DEVICE}'s address was {self.home or 'none'} and is now {now or 'none'}, so it has\n"
+                  "    left the camera's Wi-Fi. Rejoin it in Android's Wi-Fi settings.")
+        print(f"    Waiting up to {limit // 60} minutes...", flush=True)
+        self.wait_until_ready(limit)
+        self.mode("play")
+        print(f"  {self.clock()} Connected again", flush=True)
+
+    def receive(self, path, part, timeout=20):
+        """One attempt at a whole file. Returns (got, total).
+
+        The OM-5 ignores requests to resume, and seems to lock up if a download is cut
+        off partway, so once started this only stops if the camera goes quiet.
+        """
+        conn = http.client.HTTPConnection(self.host, self.port, timeout=timeout)
+        try:
+            conn.request("GET", path, headers={"User-Agent": "OI.Share v2", "Host": self.host,
+                                               "Connection": "close"})
+            reply = conn.getresponse()
+            if reply.status != 200:
+                raise Refused(f"HTTP {reply.status}")
+            total, got = int(reply.getheader("Content-Length") or 0), 0
+            with open(part, "wb") as f:
+                while block := reply.read1(64 * 1024):
+                    f.write(block)
+                    got += len(block)
+            return got, total
+        finally:
+            conn.close()
+
+    def download(self, path, size, target):
+        """Fetch one file, starting it again if the link drops."""
+        if target.exists() and target.stat().st_size == size:
+            return
+        part = target.with_name(target.name + ".part")
+        for attempt in range(6):
+            start, problem = time.monotonic(), None
+            try:
+                self.receive(path, part, 30)
+            except Refused:
+                raise
+            except (OSError, http.client.HTTPException) as e:
+                problem = e
+            got = part.stat().st_size if part.exists() else 0
+            if got == size:
+                part.replace(target)
+                took = max(time.monotonic() - start, 0.001)
+                print(f"  {target.name}: {size / 1e6:.1f} MB in {took:.0f}s ({size / 1e6 / took:.1f} MB/s)",
+                      flush=True)
+                self.learn(size / 1e6, took)
+                return
+            print(f"  {target.name}: stopped at {got / 1e6:.1f} of {size / 1e6:.1f} MB "
+                  f"({problem or 'connection closed early'}), starting it again", flush=True)
+            time.sleep(3)
+            try:
+                self.request("/get_connectmode.cgi", timeout=8)
+            except NoAnswer as e:
+                self.rejoin(why=str(e))
+        raise CameraError(f"could not download {path}. It is still on the card: "
+                          "try 'fetch', or use a card reader.")
+
+    def learn(self, megabytes, seconds):
+        """Remember how fast the link is, leaning on the newest downloads."""
+        self.rate = (self.rate + megabytes / seconds) / 2
+        try:
+            SPEED.write_text(f"{self.rate:.2f}\n")
+        except OSError:
+            pass
+
+    def grab(self, path, folder):
+        """Fetch one file while the shutter is open. Tries once. Returns done, missing or failed."""
+        target = folder / path.rsplit("/", 1)[1]
+        part = target.with_name(target.name + ".part")
+        start = time.monotonic()
+        try:
+            got, total = self.receive(path, part)
+        except Refused as e:
+            print(f"      {target.name}: camera wouldn't send it yet ({e})", flush=True)
+            return "missing"
+        except (OSError, http.client.HTTPException) as e:
+            got, total, why = 0, 0, f"stalled: {e}"
+        else:
+            why = f"only {got / 1e6:.1f} of {total / 1e6:.1f} MB arrived"
+        took = max(time.monotonic() - start, 0.001)
+        if not total or got != total:
+            print(f"      {target.name}: {why}", flush=True)
+            return "failed"
+        part.replace(target)
+        self.learn(total / 1e6, took)
+        print(f"      {target.name}: {total / 1e6:.1f} MB in {took:.0f}s, sent while shooting", flush=True)
+        return "done"
+
+
+class Courier:
+    """Sends finished frames to the phone during the next exposures, when they fit."""
+    SIZE = 18.0                                # MB, a full OM-5 raw
+
+    def __init__(self, cam, folder, every):
+        self.cam, self.folder, self.every = cam, folder, every
+        self.queue, self.last, self.count = [], None, 0
+
+    def finished(self, path=None):
+        """A frame has been saved. Its name follows on from the one before."""
+        path = path or self.next_name()
+        self.last = path
+        self.count += 1
+        if path and (self.count - 1) % self.every == 0:
+            self.queue.append(path)
+
+    def next_name(self):
+        m = re.fullmatch(r"(.*/)(.)(.{3})(\d{4})(\.\w+)", self.last or "")
+        if not m or m[4] == "9999":
+            return None                        # leave the rest to the check at the end
+        today = "123456789ABC"[time.localtime().tm_mon - 1] + time.strftime("%d")
+        return f"{m[1]}{m[2]}{today}{int(m[4]) + 1:04d}{m[5]}"
+
+    def fits(self, seconds):
+        """Will a whole raw arrive in this long, going by the speeds seen so far?"""
+        return self.SIZE / self.cam.rate + 2 < seconds
+
+    def work(self, deadline=None):
+        """Send what fits before the deadline, or everything waiting if there isn't one."""
+        while self.queue and (deadline is None or self.fits(deadline - time.monotonic())):
+            if self.cam.grab(self.queue[0], self.folder) == "failed":
+                print("      Leaving the other downloads until the end, to protect the shooting", flush=True)
+                self.queue, self.every = [], 10 ** 9
+                return
+            self.queue.pop(0)
+
+
+# The camera's replies are short and flat, so plain patterns read them. This avoids
+# Python's XML module, which is broken on some Termux installs.
+
+def tag(name, text):
+    """The text inside the first <name>...</name>, or ''."""
+    m = re.search(rf"<{name}(?:\s[^>]*)?>(.*?)</{name}>", text, re.S)
+    return html.unescape(m.group(1)).strip() if m else ""
+
+
+def read_properties(data):
+    found = {}
+    for block in re.findall(r"<desc>(.*?)</desc>", data.decode("latin-1"), re.S):
+        found[tag("propname", block)] = (tag("attribute", block) == "getset",
+                                         tag("value", block), tag("enum", block).split())
+    if not found:
+        raise CameraError(f"could not read the camera's settings list: {data[:120]!r}")
+    return found
+
+
+def subcommands(command_list, cgi):
+    """The com= values a command offers, for example starttake and stoptake."""
+    m = re.search(rf'<cgi\s+name="{cgi}"\s*>(.*?)</cgi>', command_list, re.S)
+    return re.findall(r'<param1\s+name="([^"]+)"', m.group(1)) if m else []
+
+
+def shutter_methods(command_list):
+    """Ways to shoot, likeliest first: those the camera lists, then the other known ones."""
+    offered = subcommands(command_list, "exec_takemotion")
+    known = ["starttake", "newstarttake"]
+    known.sort(key=lambda c: c not in offered)
+    methods = [c + view for c in known for view in ("", "+view")]
+    if "1st2ndpush" in subcommands(command_list, "exec_shutter"):
+        methods.insert(0, "push")
+    return methods
+
+
+# ---- sessions --------------------------------------------------------------
+
+def check_storage():
+    """Stop at once if the siril folder is a link to a card that isn't there."""
+    root = Path(DEFAULT_OUT)
+    if root.is_symlink() and not root.exists():
+        raise CameraError(f"{root} is a link to {os.readlink(root)}, which isn't there. Is the SD card in?")
+
+
+def all_sessions():
+    """Every session folder, oldest first. The names start with the date and time."""
+    root = Path(DEFAULT_OUT)
+    return sorted(p for p in root.glob("*") if p.is_dir()
+                  and re.match(r"\d{4}-\d\d-\d\d_\d{4}", p.name)) if root.exists() else []
+
+
+def new_session(name):
+    label = re.sub(r"[^\w.-]+", "-", name or "").strip("-.")
+    return Path(DEFAULT_OUT) / (time.strftime("%Y-%m-%d_%H%M") + (f"_{label}" if label else ""))
+
+
+def latest_session(purpose):
+    found = all_sessions()
+    if not found:
+        raise CameraError(f"there is no session to {purpose} yet. Run 'shoot' first.")
+    return found[-1]
+
+
+def named_session(name):
+    match = [p for p in all_sessions() if p.name == name] or \
+            [p for p in all_sessions() if name.lower() in p.name.lower()]
+    if len(match) != 1:
+        raise CameraError((f"more than one session matches '{name}': " + ", ".join(p.name for p in match))
+                          if match else f"no session matches '{name}'. See 'sessions' for the list.")
+    return match[0]
+
+
+def choose_session(args):
+    """Decide which folder this command works in. Doesn't create anything."""
+    if args.out:
+        return Path(args.out)
+    if args.session:
+        return named_session(args.session)
+    if args.cmd == "run" and not args.resume or \
+            args.cmd == "shoot" and args.kind == "lights" and not args.add:
+        return new_session(args.name)
+    folder = latest_session({"shoot": "add to", "run": "carry on with", "fetch": "download into", "where": "look at"}.get(args.cmd, "stack"))
+    if args.cmd in ("shoot", "run"):
+        started = time.mktime(time.strptime(folder.name[:15], "%Y-%m-%d_%H%M"))
+        if time.time() - started > 18 * 3600:
+            raise CameraError(f"the latest session is an old one ({folder.name}). "
+                              f"To use it anyway, add --session {folder.name}")
+    return folder
+
+
+def read_runs(folder):
+    try:
+        return json.loads((folder / "session.json").read_text())
+    except (OSError, ValueError):
+        return []
+
+
+def write_run(folder, run):
+    """Add a run to the session's record, or update the one that started at the same time."""
+    runs = [r for r in read_runs(folder) if r["started"] != run["started"]] + [run]
+    (folder / "session.json").write_text(json.dumps(runs, indent=1) + "\n")
+
+
+def describe(run):
+    return (f"{run['seconds']:g}s" + (f" ISO {run['iso']}" if run["iso"] else "")
+            + (f" f/{run['aperture']}" if run["aperture"] else ""))
+
+
+def count_raws(folder):
+    return sum(1 for p in folder.glob("*") if p.suffix.upper() == RAW)
+
+
+def f_number(text):
+    """Write an aperture the way the camera does: 4, f4 and F/4.0 all become 4.0."""
+    value = float(re.sub(r"^f/?", "", str(text).strip(), flags=re.I))
+    return f"{value:.1f}" if value < 10 else f"{value:g}"
+
+
+def load_presets():
+    """Read the presets file, writing the starter one first if there isn't one."""
+    path = Path(DEFAULT_OUT) / PRESETS_FILE
+    try:
+        if not path.exists():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(STARTER_PRESETS)
+        text = path.read_text(encoding="utf-8-sig")
+    except OSError:
+        text = STARTER_PRESETS                 # no access to storage, so use the originals
+    book = configparser.ConfigParser(interpolation=None)
+    try:
+        book.read_string(text)
+    except configparser.Error as e:
+        raise CameraError(f"can't read {path}: {str(e).splitlines()[0]}") from None
+    presets = {}
+    for name in book.sections():
+        block = dict(book[name])
+        counts = ("frames", "darks", "flats", "bias")
+        unknown = set(block) - {"seconds", "iso", "aperture", "note", *counts}
+        try:
+            if unknown:
+                raise ValueError(f"'{sorted(unknown)[0]}' isn't a setting")
+            if "seconds" not in block:
+                raise ValueError("it has no 'seconds' line")
+            preset = {"seconds": float(block["seconds"].rstrip('s" ')),
+                      "iso": int(block["iso"]) if block.get("iso") else None,
+                      "aperture": f_number(block["aperture"]) if block.get("aperture") else None,
+                      "note": block.get("note", ""),
+                      **{k: int(block[k]) if block.get(k) else None for k in counts}}
+            if any((preset[k] or 0) < 0 for k in counts):
+                raise ValueError("a number of frames can't be below 0")
+            if not 1 <= preset["seconds"] <= 60:
+                raise ValueError("'seconds' must be 1 to 60")
+        except ValueError as e:
+            raise CameraError(f"problem with [{name}] in {path}: {e}") from None
+        presets[name.lower()] = preset
+    return presets
+
+
+def cmd_presets(cam, args):
+    for name, p in load_presets().items():
+        print(f"{name}: {describe(p)}" + (f"   ({p['note']})" if p["note"] else ""))
+        counts = [f"{p[k]} {k}" for k in ("frames", "darks", "flats", "bias") if p[k]]
+        if counts:
+            print("    " + ", ".join(counts))
+    print(f"\nTo change them, edit {DEFAULT_OUT}/{PRESETS_FILE}")
+
+
+def cmd_sessions(cam, args):
+    found = all_sessions()
+    if not found:
+        print("No sessions yet")
+    for folder in found:
+        runs = [describe(r) for r in read_runs(folder) if r["kind"] == "lights"]
+        print(f"{folder.name}\n    " + ", ".join(f"{count_raws(folder / k)} {k}" for k in KINDS
+                                                  if k in ("lights", "darks") or count_raws(folder / k))
+              + (f", {' and '.join(dict.fromkeys(runs))}" if runs else "")
+              + (", stacked" if (folder / "result.fit").exists() else ""))
+        if (folder / "where.txt").exists():
+            print("    " + (folder / "where.txt").read_text(encoding="utf-8").strip())
+    loose = sum(count_raws(Path(DEFAULT_OUT) / kind) for kind in ("lights", "darks"))
+    if loose:
+        print(f"\n{loose} older files are in {DEFAULT_OUT}/lights or darks, outside any session")
+
+
+def fetch_files(cam, files, folder):
+    folder.mkdir(parents=True, exist_ok=True)
+    need = sum(size for size, _ in files.values())
+    free = shutil.disk_usage(folder).free
+    if need * 1.1 > free:
+        raise CameraError(f"not enough space: need {need / 1e9:.1f} GB, {free / 1e9:.1f} GB free")
+    print(f"Downloading {len(files)} raw files ({need / 1e6:.0f} MB) to {folder}")
+    # The OM-5 sent files faster in shooting mode, so try that first.
+    fast = True
+    try:
+        cam.mode("rec")
+    except CameraError:
+        fast = False
+        cam.mode("play")
+    for path in sorted(files):
+        target = folder / path.rsplit("/", 1)[1]
+        try:
+            cam.download(path, files[path][0], target)
+        except Refused:
+            if not fast:
+                raise
+            fast = False
+            cam.mode("play")
+            cam.download(path, files[path][0], target)
+
+
+# ---- commands --------------------------------------------------------------
+
+def cmd_probe(cam, args):
+    """Look, don't touch: no pictures taken, no settings changed."""
+    raw = []                                   # everything the camera said, for fault-finding
+    failed = []
+
+    def ask(path):
+        data = cam.request(path, timeout=30)
+        text = re.sub(r"<(Serial\d+)>.*?</", r"<\1>(removed)</", data.decode("latin-1"))
+        raw.append(f"=== {path}\n{text}\n")
+        return data
+
+    def step(label, work):
+        """Carry on after a failure, so one run shows as much as possible."""
+        try:
+            work()
+        except CameraError as e:
+            failed.append(label)
+            print(f"  FAILED: {label}: {e}")
+
+    def commands():
+        offered = re.findall(r'<cgi\s+name="([^"]+)"', ask("/get_commandlist.cgi").decode("latin-1"))
+        for name in ("switch_cammode", "get_camprop", "set_camprop", "exec_shutter", "get_imglist"):
+            print(f"  {name}: {'yes' if name in offered else 'NOT OFFERED'}")
+            if name not in offered and name != "exec_shutter":
+                failed.append(name)
+        text = raw[-1]
+        print(f"  exec_takemotion offers: {' '.join(subcommands(text, 'exec_takemotion')) or '(nothing listed)'}")
+
+    def settings():
+        cam.mode("rec")
+        props = read_properties(ask("/get_camprop.cgi?com=desc&propname=desclist"))
+        for name in ("takemode", "drivemode", "shutspeedvalue", "isospeedvalue", "focalvalue"):
+            if name in props:
+                writable, value, allowed = props[name]
+                print(f"  {name} = {value} ({'can be set' if writable else 'read only'})")
+                print(f"      {' '.join(allowed)}")
+            else:
+                print(f"  {name}: not reported")
+
+    def card():
+        cam.mode("play")
+        ask("/get_imglist.cgi?DIR=/DCIM")
+        print(f"  raw files on card: {len(cam.raws())}")
+
+    print("Camera:", tag("model", ask("/get_caminfo.cgi").decode("latin-1")) or "(no name given)")
+    step("command list", commands)
+    step("settings", settings)
+    step("card", card)
+    try:
+        Path("probe_raw.txt").write_text("\n".join(raw))
+        print("  full replies saved to probe_raw.txt")
+    except OSError as e:
+        print(f"  could not save probe_raw.txt ({e})")
+    print("\nLooks usable. Next: trial" if not failed
+          else f"\nProblems with: {', '.join(failed)}")
+
+
+def find_method(cam):
+    """Take a 1-second picture each known way, until a file turns up on the card."""
+    commands = cam.request("/get_commandlist.cgi").decode("latin-1")
+    settings = BASE + [("shutspeedvalue", '1"', "shutter")]
+    print("Looking for a way to release the shutter")
+    for method in shutter_methods(commands):
+        name = method.replace("+view", " with live view")
+        try:
+            cam.mode("play")
+            before = set(cam.files())
+            cam.enter_rec(settings, method, quiet=True)
+            cam.fire(method, 1)
+            time.sleep(4)
+            cam.wait_until_ready()
+            cam.stop_view()
+            cam.mode("play")
+            new = set(cam.files()) - before
+        except Refused as e:
+            print(f"  {name}: no ({str(e).split('HTTP ')[-1]})")
+            continue
+        except CameraError as e:
+            if "focus" in str(e):
+                raise
+            print(f"  {name}: no reply ({e})")
+            cam.wait_until_ready(60)
+            continue
+        if not new:
+            print(f"  {name}: accepted, but no picture appeared")
+            continue
+        print(f"  {name}: WORKS ({', '.join(sorted(p.rsplit('/', 1)[1] for p in new))})")
+        if not any(p.upper().endswith(RAW) for p in new):
+            raise CameraError("it took a JPEG only. Set the camera to RAW, then run this again.")
+        try:
+            MEMORY.write_text(method)
+        except OSError:
+            pass
+        return method
+    raise CameraError("none of the known ways took a picture. "
+                      "Check it is on manual focus with the card in, and send this output.")
+
+
+def cmd_trial(cam, args):
+    find_method(cam)
+    print("\nReady. The camera is now set to a 1 second shutter.\n"
+          "Next: shoot --preset untracked --frames 3")
+
+
+def exposure(args):
+    """The settings to apply: the preset, with anything given on the command line on top."""
+    kind = getattr(args, "kind", "lights")
+    if kind == "flats":
+        # In A the camera meters the scene to a mid grey, which is just what a flat needs.
+        return [("takemode", "A", "mode"), BASE[1], ("isospeedvalue", str(FLAT_ISO), "ISO")] + \
+               ([("focalvalue", args.aperture, "aperture")] if args.aperture else [])
+    if kind == "bias":
+        return BASE + [("shutspeedvalue", "8000", "shutter"), ("isospeedvalue", str(FLAT_ISO), "ISO")]
+    settings = BASE + [("shutspeedvalue", f'{args.seconds:g}"', "shutter")]
+    if args.iso:
+        settings.append(("isospeedvalue", str(args.iso), "ISO"))
+    if args.aperture:
+        settings.append(("focalvalue", args.aperture, "aperture"))
+    return settings
+
+
+def warn_noise_reduction(cam):
+    """The camera reports this setting but won't let it be changed over Wi-Fi."""
+    value = cam.properties().get("noisereduction", (False, "off", []))[1]
+    if value != "off":
+        print(f"\nNoise Reduct. is {value.upper()}. Each frame can take twice as long, so you get half\n"
+              "the exposure per hour. Turn it off: MENU > Custom Menu > Noise Reduct. > Off")
+    return value != "off"
+
+
+def cmd_setup(cam, args):
+    """Apply the settings without shooting, then say what is left to do by hand."""
+    print("Set over Wi-Fi")
+    cam.enter_rec(exposure(args))
+    print("\nPlease check these on the camera, as Wi-Fi can't see them")
+    print("  RAW, manual focus, stabiliser off")
+    warn_noise_reduction(cam)
+
+
+def steady(cam, work):
+    """Do something that is safe to repeat, starting it again if the link drops midway."""
+    for attempt in range(6):
+        try:
+            return work()
+        except NoAnswer as e:
+            if attempt == 5:
+                raise
+            cam.rejoin(why=str(e))
+
+
+def cmd_link(cam, args):
+    """Call the camera once a second for a minute, to show how good the connection is."""
+    model = tag("model", cam.request("/get_caminfo.cgi").decode("latin-1"))
+    if not model:
+        raise CameraError(f"something answered, but it isn't the camera. Check which Wi-Fi the {DEVICE} is on.")
+    print(f"Connected to {model}. One dot a second: . answered, x missed")
+    times, gap, longest, why = [], 0, 0, {}
+    for n in range(60):
+        start = time.monotonic()
+        try:
+            cam.request("/get_connectmode.cgi", timeout=3, tries=1)
+            times.append(time.monotonic() - start)
+            gap = 0
+            print(".", end="", flush=True)
+        except CameraError as e:
+            gap += max(1, time.monotonic() - start)
+            longest = max(longest, gap)
+            why[str(e)] = why.get(str(e), 0) + 1
+            print("x", end="", flush=True)
+        if n == 29:
+            print()
+        time.sleep(max(0, 1 - (time.monotonic() - start)))
+    print(f"\n{len(times)} of 60 answered, longest gap {longest:.0f}s")
+    if times:
+        times.sort()
+        print(f"Reply time: usually {times[len(times) // 2] * 1000:.0f} ms, slowest {times[-1] * 1000:.0f} ms")
+    for reason, count in why.items():
+        print(f"  {count} x {reason}")
+
+
+def cmd_speed(cam, args):
+    """Download one raw over and over, showing the speed every 5 seconds. Keeps nothing."""
+    def look():
+        cam.mode("play")
+        return cam.raws()
+
+    raws = steady(cam, look)
+    if not raws:
+        raise CameraError("there are no raw files on the card to test with")
+    path = max(raws, key=lambda p: (raws[p][1], p))
+    cam.mode("rec")
+    if not args.no_ping:
+        cam.keep_awake()
+    print(f"Sending {path.rsplit('/', 1)[1]} repeatedly for {args.minutes:g} min, then finishing the last one."
+          + ("\nIf it slows down, touch the phone's screen and see if it recovers." if PHONE else ""))
+    began = tick = time.monotonic()
+    moved = 0
+    while time.monotonic() - began < args.minutes * 60:
+        conn = http.client.HTTPConnection(cam.host, cam.port, timeout=30)
+        try:
+            conn.request("GET", path, headers={"User-Agent": "OI.Share v2", "Host": cam.host,
+                                               "Connection": "close"})
+            reply = conn.getresponse()
+            if reply.status != 200:
+                raise CameraError(f"the camera refused the file (HTTP {reply.status})")
+            while block := reply.read1(64 * 1024):      # always to the end, never cut off
+                moved += len(block)
+                now = time.monotonic()
+                if now - tick >= 5:
+                    rate = moved / 1e6 / (now - tick)
+                    print(f"  {cam.clock()}  {rate:4.2f} MB/s  {'#' * round(rate * 20)}", flush=True)
+                    tick, moved = now, 0
+        except (OSError, http.client.HTTPException) as e:
+            print(f"  {cam.clock()}  stopped: {e}", flush=True)
+            cam.wait_until_ready(120)
+            tick, moved = time.monotonic(), 0
+        finally:
+            conn.close()
+
+
+def expose(cam, method, args, frame, courier):
+    """Take one picture, sending earlier ones to the phone while the shutter is open."""
+    problem = []
+
+    def shoot():
+        try:
+            cam.fire_when_free(method, args.seconds)
+        except CameraError as e:
+            problem.append(e)
+
+    began = time.monotonic()
+    cam.asked = began
+    shot = threading.Thread(target=shoot, daemon=True)
+    shot.start()
+    if courier and courier.queue and args.wait != "separate":
+        # A refusal comes back at once, so 2 quiet seconds mean the shutter is open.
+        while shot.is_alive() and time.monotonic() - cam.asked < 2:
+            time.sleep(0.2)
+        if shot.is_alive():
+            courier.work(None if args.wait else cam.asked + args.seconds - 1.5)
+    shot.join()
+    if problem:
+        raise problem[0]
+    # The camera times the exposure itself; we only wait for it to end.
+    time.sleep(max(0.0, frame - (time.monotonic() - max(began, cam.asked))))
+    cam.wait_until_ready()
+
+
+def ask(prompt):
+    """Wait for an answer. Anything typed earlier is dropped, so a stray Enter can't count."""
+    if sys.stdin.isatty():
+        try:
+            import termios
+            termios.tcflush(sys.stdin, termios.TCIFLUSH)
+        except (ImportError, OSError):
+            pass
+        print("\a", end="")                    # Termux buzzes, in case you've wandered off
+    try:
+        return input(prompt).strip().lower()
+    except EOFError:
+        raise CameraError("nobody there to answer") from None
+
+
+def take(cam, args, ready=False):
+    """Shoot one set of frames. Returns the new raws on the card, {path: (size, when)}."""
+    kind = args.kind
+    out = args.folder / kind
+    method = MEMORY.read_text().strip() if MEMORY.exists() else find_method(cam)
+    settings = exposure(args)
+
+    def look():
+        cam.mode("play")
+        return cam.raws()
+
+    if not args.no_ping:
+        cam.keep_awake()
+    before = steady(cam, look)
+    out.mkdir(parents=True, exist_ok=True)     # only now, so a failed start leaves no empty folder
+    for old in out.glob("*.part"):             # leftovers from a run that was cut short
+        old.unlink()
+    if not ready:
+        print(f"Session: {args.folder.name}")
+    # "after" lets a later --resume work out which files are ours if this is cut short.
+    run = {"started": time.strftime("%Y-%m-%d %H:%M:%S"), "kind": kind, "asked": args.frames, "taken": 0,
+           "seconds": args.seconds, "iso": FLAT_ISO if kind in ("flats", "bias") else args.iso, "aperture": args.aperture, "preset": args.preset,
+           "after": max(((when, path) for path, (_, when) in before.items()), default=None)}
+    if getattr(args, "plan", None):
+        run["plan"] = args.plan
+    write_run(args.folder, run)
+    if kind != "lights" and not ready:
+        ask(GET_READY[kind] + "\nPress Enter when ready ")
+    print("Settings")
+    steady(cam, lambda: cam.enter_rec(settings, method))
+    slow = kind in ("lights", "darks") and warn_noise_reduction(cam)
+    frame = args.seconds * (2 if slow else 1) + args.gap
+    if slow or not ready:
+        print(f"\nAbout {max(1, round(args.frames * (frame + 1) / 60))} min for {args.frames} frames")
+    live = (args.live or args.wait) and not args.no_download
+    every = args.preview_every or args.every
+    courier = Courier(cam, out, every) if live else None
+    if courier and every == 1 and not args.wait and not courier.fits(args.seconds - 4):
+        print(f"A raw takes about {Courier.SIZE / cam.rate:.0f}s to send, too long to fit in these exposures, so\n"
+              "the downloads will come at the end. Add --wait to hold each frame until the last has\n"
+              "arrived, or --every 10 to have a few sent as you go.")
+        courier = None
+    if args.delay:
+        print(f"Starting in {args.delay}s")
+        time.sleep(args.delay)
+
+    preview = Preview(args.folder) if args.preview and courier and kind == "lights" else None
+    n = lost = refused = 0
+    try:
+        while n < args.frames:
+            try:
+                expose(cam, method, args, frame, courier)
+                refused = 0
+            except Refused:
+                refused += 1                   # it may have slipped out of shooting mode
+                if refused > 2:
+                    raise
+                steady(cam, lambda: cam.enter_rec(settings, method, quiet=True))
+                continue
+            except NoAnswer as e:
+                lost += 1
+                if lost > 20:
+                    raise
+                cam.rejoin(why=str(e))                   # a frame may or may not have been saved
+                steady(cam, lambda: cam.enter_rec(settings, method, quiet=True))
+                if courier:
+                    courier.last = None        # names can't be predicted any more
+                continue
+            n += 1
+            print(f"  {cam.clock()} frame {n}/{args.frames}", flush=True)
+            if n == 1:
+                # The camera can say OK without taking a picture, so look for the file.
+                time.sleep(2)
+                new = sorted(set(steady(cam, look)) - set(before))
+                if not new:
+                    raise CameraError("the first frame made no raw file. Check manual focus, "
+                                      "RAW quality and that the card isn't full.")
+                if courier:
+                    courier.finished(new[-1])
+                if args.frames > 1:
+                    steady(cam, lambda: cam.enter_rec(settings, method, quiet=True))
+            elif courier:
+                courier.finished()
+            if courier and (args.wait == "separate" or not args.wait and courier.every > 1
+                            and not courier.fits(args.seconds - 4)):
+                courier.work()                 # nothing else is going on while this one is sent
+    except KeyboardInterrupt:
+        print("\nStopped early. Keeping what was taken.")
+        cam.wait_until_ready(int(frame) + 40)
+    finally:
+        if preview:
+            preview.finish()
+
+    cam.stop_view()
+    time.sleep(2)
+    new = {p: v for p, v in steady(cam, look).items() if p not in before}
+    print(f"{len(new)} new raw files on the card")
+    write_run(args.folder, {**run, "taken": len(new), "files": sorted(new)})
+    return new
+
+
+def bring(cam, wanted, out):
+    """Download whichever of these the phone doesn't already have."""
+    here = {p for p in wanted if (out / p.rsplit("/", 1)[1]).exists()
+            and (out / p.rsplit("/", 1)[1]).stat().st_size == wanted[p][0]}
+    if here:
+        print(f"{len(here)} {out.name} already on the {DEVICE}")
+    if len(here) < len(wanted):
+        fetch_files(cam, {p: v for p, v in wanted.items() if p not in here}, out)
+
+
+SIRIL = []
+NO_SIRIL = "can't find Siril" + (", here or in Termux's Ubuntu" if PHONE else "")
+
+
+def siril_command():
+    """How to start Siril: directly, or from Termux by way of Ubuntu. [] if it isn't there."""
+    if not SIRIL:
+        for way in (["siril-cli"], ["proot-distro", "login", "ubuntu", "--", "siril-cli"]):
+            try:
+                if shutil.which(way[0]) and not subprocess.run(
+                        way + ["--version"], timeout=60, stdin=subprocess.DEVNULL,
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
+                    SIRIL.extend(way)
+                    break
+            except (OSError, subprocess.SubprocessError):
+                pass
+    return SIRIL
+
+
+def siril_run(folder, work, script):
+    """The command that runs a Siril script in a folder, using a copy of Siril's settings.
+
+    Siril saves set16bits and cd for good, so without the copy they would change your own Siril.
+    """
+    kept = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "siril"
+    copy = work / "settings.ini"
+    try:
+        newest = max(kept.glob("config*.ini"), key=lambda p: p.stat().st_mtime)
+        copy.write_bytes(newest.read_bytes())
+    except (OSError, ValueError):
+        copy.write_text("")                    # Siril fills in its usual settings
+    return [*siril_command(), "-i", str(copy), "-d", str(folder), "-s", str(script)]
+
+
+def ubuntu(program):
+    """The same way in as for Siril, but for another program."""
+    return [*siril_command()[:-1], program]
+
+
+def has_solver():
+    try:
+        return bool(siril_command()) and not subprocess.run(
+            ubuntu("solve-field") + ["--help"], timeout=60, stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def solver_steps(picture):
+    """Match the stars to a catalogue, for any lens. Works offline, and cleans up in /tmp."""
+    return [*ubuntu("solve-field"), "--no-plots", "--overwrite", "--no-remove-lines", "--uniformize", "0",
+            "--downsample", "2", "--cpulimit", "120", "--scale-units", "degwidth", "--scale-low", "1",
+            "--scale-high", "100", "--dir", "/tmp/om5astro", str(picture)]
+
+
+def read_solution(folder, log):
+    """'RA 00h 42m 44s, Dec +41 16 08 ...' from the solver's output, or ''. Kept in where.txt."""
+    at = re.search(r"Field center: \(RA H:M:S, Dec D:M:S\) = \((\d+):(\d+):([\d.]+), ([+-]?\d+):(\d+):([\d.]+)\)", log)
+    size = re.search(r"Field size: ([\d.]+) x ([\d.]+) (\w+)", log)
+    if not at:
+        return ""
+    text = f"RA {at[1]}h {at[2]}m {float(at[3]):02.0f}s, Dec {at[4]}\u00b0 {at[5]}' {float(at[6]):02.0f}\""
+    if size:
+        text += f" ({float(size[1]):.1f} x {float(size[2]):.1f} {size[3]} across)"
+    (folder / "where.txt").write_text(text + "\n", encoding="utf-8")
+    return text
+
+
+def cmd_where(cam, args):
+    """Say where a session's pictures point, from its stack, its preview or its first light."""
+    if not siril_command():
+        raise CameraError(NO_SIRIL + " (apt install siril)")
+    if not has_solver():
+        raise CameraError("the star matcher isn't installed. In Ubuntu, on home Wi-Fi:\n"
+                          "  apt install -y --no-install-recommends astrometry.net astrometry-data-tycho2")
+    folder = args.folder.resolve()
+    print(f"Session: {folder.name}")
+    pictures = [p for p in (folder / "preview.jpg", folder / "live.jpg") if p.exists()]
+    lights = sorted(p for p in folder.glob("lights/*") if p.suffix.upper() == RAW)
+    if not pictures and lights:
+        work = folder / "quick"
+        shutil.rmtree(work, ignore_errors=True)
+        work.mkdir()
+        (work / "one.ssf").write_text(f"requires 1.2.0\nset16bits\ncd quick\nload ../lights/{lights[0].name}\n"
+                                      f"extract_Green\nload Green_{lights[0].stem}\nautostretch\n"
+                                      "savejpg ../live 90\nclose\n")
+        subprocess.run(siril_run(folder, work, work / "one.ssf"),
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        shutil.rmtree(work, ignore_errors=True)
+        pictures = [p for p in [folder / "live.jpg"] if p.exists()]
+    if not pictures:
+        raise CameraError("there are no lights in it that Siril can open")
+    for picture in pictures:
+        log = subprocess.run(solver_steps(picture), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.STDOUT, text=True, errors="replace").stdout
+        found = read_solution(folder, log)
+        if found:
+            print(f"The centre of {picture.name} is\n  {found}")
+            return
+    raise CameraError("couldn't match the stars. It needs a dozen or so sharp ones, without trails or cloud")
+
+
+class Preview:
+    """Restacks the lights that have arrived, in the background. It never holds up the shooting.
+
+    It uses half-size frames in one colour, without darks or flats, so it is quick and rough.
+    """
+    def __init__(self, folder):
+        self.folder = folder.resolve()
+        self.work = self.folder / "quick"      # only ever holds this class's temporary files
+        shutil.rmtree(self.work, ignore_errors=True)
+        self.quit, self.job = threading.Event(), None
+        self.seen, self.total, self.lost = set(), 0, 0
+        self.tries = 4                         # goes at finding where the camera points
+        self.thread = threading.Thread(target=self.watch, daemon=True)
+        self.thread.start()
+
+    def watch(self):
+        while not self.quit.wait(2):
+            names = [p.name for p in sorted((self.folder / "lights").glob("*"))
+                     if p.suffix.upper() == RAW and p.name not in self.seen]
+            if names:
+                self.seen.update(names)
+                try:
+                    self.update(names)
+                except (OSError, ValueError) as e:
+                    print(f"      Preview: {e}", flush=True)
+
+    def update(self, names):
+        self.work.mkdir(exist_ok=True)
+        for old in {*self.work.glob("*.seq"), *self.work.glob("r_q_*")}:
+            old.unlink()                       # or Siril would only see the frames it knew last time
+        steps = ["requires 1.2.0", "set16bits", "cd quick"]
+        for n, name in enumerate(names, self.total + 1):
+            steps += [f"load ../lights/{name}", "extract_Green",
+                      f"load Green_{name.rsplit('.', 1)[0]}", f"save q_{n:05d}"]
+        self.total = total = self.total + len(names)
+        if total > 1:
+            steps += ["register q_", "stack r_q_ rej 3 3 -norm=addscale -output_norm -out=sofar", "load sofar"]
+        steps += ["autostretch", "savejpg ../live 90", "close"]
+        script = self.work / "quick.ssf"
+        script.write_text("\n".join(steps) + "\n")
+        log = self.start(siril_run(self.folder, self.work, script))
+        if self.job.returncode < 0:            # told to stop by finish()
+            return
+        used = re.search(r"Total: \d+ failed, (\d+) registered", log)
+        used = int(used[1]) if used else 0
+        wide = re.findall(r"FWHM:\s+([\d.]+)", log)
+        worked = "Script execution finished successfully" in log
+        if worked:
+            width = 2 * float(sorted(wide, key=float)[len(wide) // 2]) if wide else 0
+            note = f", stars about {width:.1f} pixels wide" if wide else ""
+            print(f"      Preview: {total if total == 1 else used} of {total} lights in live.jpg{note}", flush=True)
+        if total > 1 and total - used > self.lost:
+            print("      Preview: a new light couldn't be lined up. Check for cloud, dew, focus or a "
+                  "knocked tripod", flush=True)
+        self.lost = total - used if total > 1 else 0
+        if self.quit.is_set():
+            return
+        if worked and self.tries:
+            self.locate()
+        elif not worked and total > 1 and (not used or total > 2):
+            # They are all lined up with the first, so if that was cloudy nothing will ever match.
+            print("      Preview: starting again from the newest light", flush=True)
+            for old in self.work.glob("q_*.fit"):
+                old.unlink()
+            self.total = self.lost = 0
+            self.update(names[-1:])
+
+    def locate(self):
+        """Say where the camera points, once. A cloudy or blurred first frame gets a few more goes."""
+        if self.tries == 4 and not has_solver():
+            self.tries = 0
+            return
+        self.tries -= 1
+        found = read_solution(self.folder, self.start(solver_steps(self.folder / "live.jpg")))
+        if found:
+            self.tries = 0
+            print(f"      Pointing at {found}", flush=True)
+        elif not self.tries and self.job.returncode >= 0:
+            print("      Couldn't work out where the camera is pointing. Check the focus, and for cloud", flush=True)
+
+    def start(self, command):
+        """Run something at low priority and return what it printed."""
+        nice = ["nice", "-n", "10"] if shutil.which("nice") else []
+        self.job = subprocess.Popen([*nice, *command], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, text=True, errors="replace", start_new_session=True)
+        return self.job.communicate()[0]
+
+    def finish(self):
+        """Stop, giving any preview that's being made a little time to finish."""
+        self.quit.set()
+        self.thread.join(20)
+        if self.job and self.job.poll() is None:
+            try:
+                os.killpg(self.job.pid, signal.SIGTERM)
+            except OSError:
+                pass
+        self.thread.join(10)
+        shutil.rmtree(self.work, ignore_errors=True)
+
+
+def cmd_shoot(cam, args):
+    new = take(cam, args)
+    out = args.folder / args.kind
+    if args.no_download:
+        print(f"Copy them to {out}")
+        return
+    bring(cam, {p: new[p] for p in sorted(new)[::args.every]}, out)
+    if args.stack:
+        cmd_stack(cam, args)
+
+
+# ---- a whole session -------------------------------------------------------
+
+def already_taken(cam, folder):
+    """{kind: {path: (size, when), or None if it has left the card}} from the session's record."""
+    def look():
+        cam.mode("play")
+        return cam.raws()
+
+    raws, runs = steady(cam, look), read_runs(folder)
+    order = sorted((when, path) for path, (_, when) in raws.items())
+    mark = [((tuple(r["after"][0]), r["after"][1]) if r.get("after") else ()) for r in runs]
+    found = {kind: {} for kind in KINDS}
+    for i, run in enumerate(runs):
+        if "files" not in run and "after" in run:
+            # It was cut short, so its files are those saved between it and the run after it.
+            end = mark[i + 1] if i + 1 < len(runs) else None
+            run["files"] = [k[1] for k in order if k > mark[i] and (end is None or k <= end)][:run["asked"]]
+            write_run(folder, {**run, "taken": len(run["files"])})
+        found[run["kind"]].update({p: raws.get(p) for p in run.get("files", [])})
+    return found
+
+
+def minutes(kind, count, args):
+    each = (args.seconds if kind in ("lights", "darks") else 1) + args.gap + 1
+    return f"about {max(1, round(count * each / 60))} min"
+
+
+def cmd_run(cam, args):
+    """Every stage in turn, asking before each, with the downloads at the end."""
+    plan = args.plan["frames"]
+    name = f"--out {args.out}" if args.out else f"--session {args.folder.name}"
+    again = f"python3 {Path(__file__).resolve()} run --resume {name}"
+    try:
+        if not args.no_ping:
+            cam.keep_awake()
+        have = already_taken(cam, args.folder) if args.resume else {kind: {} for kind in KINDS}
+        todo = [k for k in ORDER if plan[k] > len(have[k])]
+        what = {"lights": describe(vars(args)), "darks": "same settings, lens cap on",
+                "bias": "lens cap on", "flats": "plain, even light"}
+        print(f"Session: {args.folder.name}")
+        for kind in ORDER:
+            if kind in todo:
+                left = plan[kind] - len(have[kind])
+                print(f"  {left} {'more ' if have[kind] else ''}{kind}: {what[kind]}, {minutes(kind, left, args)}")
+            elif plan[kind]:
+                print(f"  {kind}: done")
+        if todo and not (args.no_download or args.live or args.wait):
+            count = sum(plan[k] - len(have[k]) for k in todo)
+            print(f"  then {count} raws to download, "
+                  f"roughly {max(1, round(count * Courier.SIZE / cam.rate / 60))} min")
+        if plan["flats"] and not plan["bias"] and not find_bias(args.folder):
+            print("  The flats won't be used without bias frames, and there are none yet")
+
+        for i, kind in enumerate(todo, 1):
+            left = plan[kind] - len(have[kind])
+            print(f"\n---- Stage {i} of {len(todo)}: {left} {kind}, {minutes(kind, left, args)} ----")
+            capped = kind == "bias" and have["darks"] and i > 1 and todo[i - 2] == "darks"
+            print("Leave the lens cap on." if capped else GET_READY[kind])
+            old = find_bias(args.folder) if kind == "bias" and not have["bias"] else None
+            if old:
+                print(f"You already have {count_raws(old)} from {old.parent.name}: type s to use those.")
+            while (answer := ask("Enter when ready, s to skip, q to finish here: ")) not in ("", "s", "q", "y"):
+                pass
+            if answer == "q":
+                break
+            if answer == "s":
+                continue
+            quick = kind in ("bias", "flats")  # over in a moment, so nothing is sent during them
+            stage = argparse.Namespace(**{**vars(args), "kind": kind, "frames": left,
+                                          "seconds": 1 if quick else args.seconds,
+                                          "live": args.live and not quick
+                                          and not (args.preview_every and kind == "darks"),
+                                          "wait": None if quick else args.wait})
+            have[kind].update(take(cam, stage, ready=True))
+
+        total = sum(len(v) for v in have.values())
+        if not total:
+            print("\nNothing was taken")
+            return
+        if todo:
+            print("\nThat's the shooting finished.")
+        missing = [k for k in ORDER if plan[k] > len(have[k]) and not (k == "bias" and find_bias(args.folder))]
+        if args.no_download:
+            for kind in ORDER:
+                names = sorted(p.rsplit("/", 1)[1] for p in have[kind])
+                if names:
+                    print(f"  {kind}: {names[0]} to {names[-1]} ({len(names)})")
+            print(f"Copy each kind to its own folder in {args.folder}\nor download them later with: {again}")
+        else:
+            print(f"You can pack up, but keep the camera on and near the {DEVICE} until this is done.")
+            for kind in ORDER:
+                bring(cam, {p: v for p, v in have[kind].items() if v}, args.folder / kind)
+            print(f"Everything is on the {DEVICE}")
+        if missing:
+            print(f"Still to take: {', '.join(missing)}. To do that later: {again}")
+    except (CameraError, KeyboardInterrupt) as e:
+        if (args.folder / "session.json").exists():
+            print(f"\nWhat has been taken is safe on the card. To carry on from here:\n  {again}")
+        raise e
+    if args.stack:
+        cmd_stack(cam, args)
+
+
+def cmd_fetch(cam, args):
+    def look():
+        cam.mode("play")
+        return cam.raws()
+
+    cam.keep_awake()
+    raws = steady(cam, look)
+    latest = sorted(raws, key=lambda p: (raws[p][1], p))[-args.last:]
+    fetch_files(cam, {p: raws[p] for p in latest},
+                args.folder / args.kind)
+
+
+def find_bias(folder):
+    """This session's bias frames, or the newest from any other: they change very little."""
+    for place in [folder] + all_sessions()[::-1]:
+        if count_raws(place / "bias") >= 3:
+            return (place / "bias").resolve()
+    return None
+
+
+def cmd_stack(cam, args):
+    out = args.folder.resolve()
+    lights = [p for p in out.glob("lights/*") if p.suffix.upper() == RAW]
+    darks = [p for p in out.glob("darks/*") if p.suffix.upper() == RAW]
+    if len(lights) < 3:
+        raise CameraError(f"need at least 3 light frames in {out}/lights, found {len(lights)}")
+    if not siril_command():
+        raise CameraError(NO_SIRIL + " (apt install siril)")
+    use_darks = len(darks) >= 3
+    if not use_darks:
+        print("Fewer than 3 darks, so stacking without them")
+    flats = count_raws(out / "flats")
+    bias = find_bias(out) if flats >= 3 else None
+    if flats and flats < 3:
+        print("Fewer than 3 flats, so stacking without them")
+    elif flats and not bias:
+        print("Flats need at least 3 bias frames to work, and there are none yet, so stacking\n"
+              "without the flats. To fix it: shoot --bias, then stack again")
+    free = shutil.disk_usage(out).free / 1e9
+    if free < 0.3 * len(lights):
+        raise CameraError(f"about {0.3 * len(lights):.0f} GB free space needed, {free:.0f} GB available")
+
+    steps = ["requires 1.2.0", "set16bits"]
+    if use_darks:
+        steps += ["cd darks", "convert dark -out=../process", "cd ../process",
+                  "stack dark rej 3 3 -nonorm -out=dark_stacked", "cd .."]
+    if bias:
+        steps += [f"cd {bias}", f"convert bias -out={out}/process", f"cd {out}/process",
+                  "stack bias rej 3 3 -nonorm -out=bias_stacked", "cd ../flats",
+                  "convert flat -out=../process", "cd ../process", "calibrate flat -bias=bias_stacked",
+                  "stack pp_flat rej 3 3 -norm=mul -out=flat_stacked", "cd .."]
+    # A dark already contains the bias, so only one of the two is taken off the lights.
+    fix = (" -dark=dark_stacked -cc=dark" if use_darks else " -bias=bias_stacked" if bias else "") \
+        + (" -flat=flat_stacked -equalize_cfa" if bias else "")
+    steps += ["cd lights", "convert light -out=../process", "cd ../process",
+              f"calibrate light{fix}{' -cfa' if fix else ''} -debayer",
+              "register pp_light",
+              "stack r_pp_light rej 3 3 -norm=addscale -fastnorm -output_norm -out=../result",
+              "cd ..", "load result", "autostretch", "savejpg preview 95", "close"]
+    script = out / "stack.ssf"
+    script.write_text("\n".join(steps) + "\n")
+    work = out / "process"                     # only ever holds Siril's temporary files
+    if work.exists():
+        shutil.rmtree(work)
+    work.mkdir()
+    extras = ([f"{len(darks)} darks"] if use_darks else []) + \
+             ([f"{flats} flats", f"{count_raws(bias)} bias"] if bias else [])
+    print(f"Stacking {out.name}: {len(lights)} lights" + (f" with {', '.join(extras)}" if extras else ""))
+    began = time.monotonic()
+    run = subprocess.run(siril_run(out, work, script), stdin=subprocess.DEVNULL,
+                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+    (out / "siril.log").write_text(run.stdout)
+    if run.returncode or "Script execution finished successfully" not in run.stdout:
+        raise CameraError(f"Siril failed. The end of {out}/siril.log:\n" + run.stdout[-600:])
+    for line in run.stdout.splitlines():
+        if "registered." in line:
+            print(" ", line.replace("log: ", ""))
+    shutil.rmtree(work, ignore_errors=True)
+    print(f"  Siril took {(time.monotonic() - began) / 60:.1f} min")
+    print(f"Done: {out}/preview.jpg to look at, {out}/result.fit to edit")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--camera", default="192.168.0.10", help=argparse.SUPPRESS)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("probe", help="check what the camera supports; changes nothing")
+    sub.add_parser("link", help="measure the Wi-Fi link for a minute")
+    v = sub.add_parser("speed", help="show how download speed changes over a few minutes")
+    v.add_argument("--minutes", type=float, default=3)
+    v.add_argument("--no-ping", action="store_true", help="don't keep the link awake (to compare)")
+    sub.add_parser("trial", help="take a 1-second picture to find out how the shutter works")
+    r = sub.add_parser("run", help="a whole session: lights, darks, bias and flats, asking before each")
+    r.set_defaults(kind="lights", add=False, every=1)
+    r.add_argument("--frames", type=int, help="how many lights")
+    for kind in ("darks", "flats", "bias"):
+        r.add_argument(f"--{kind}", type=int, metavar="N", help=f"how many {kind} (0 for none)")
+    r.add_argument("--resume", action="store_true",
+                   help="carry on with the latest session: take and download only what's missing")
+    s = sub.add_parser("shoot", help="take one kind of frame, then download them")
+    s.add_argument("--frames", type=int, help="how many (15 if not given, for darks, flats and bias)")
+    s.add_argument("--every", type=int, default=1, metavar="N",
+                   help="download only every Nth frame, to check on things as you go")
+    for p in (r, s):
+        p.add_argument("--gap", type=float, default=2, help="pause after each frame (default 2)")
+        p.add_argument("--delay", type=int, default=5, help="wait before the first frame (default 5)")
+        p.add_argument("--live", action="store_true",
+                       help="download during the exposures, if they're long enough for a raw to arrive")
+        p.add_argument("--wait", nargs="?", const="overlap", choices=("overlap", "separate"),
+                       help="hold each frame until the one before has arrived. 'separate' never "
+                            "downloads during an exposure: gentler, but about half the frames")
+        p.add_argument("--no-ping", action="store_true", help="don't keep calling the camera (for testing)")
+        p.add_argument("--no-download", action="store_true", help="leave the files on the card")
+        p.add_argument("--stack", action="store_true", help="stack when the download ends")
+        p.add_argument("--preview", action="store_true",
+                       help="keep a rough stack of the lights so far in live.jpg. Downloads as it "
+                            "goes: every light if your link is quick enough, otherwise 1 in 10")
+        p.add_argument("--name", help="a label for the new session, such as orion")
+    u = sub.add_parser("setup", help="set the camera up without shooting")
+    for p in (r, s, u):
+        p.add_argument("--preset", help="a name from presets.txt")
+        p.add_argument("--seconds", type=float, help="shutter time, 1 to 60")
+        p.add_argument("--iso", type=int)
+        p.add_argument("--aperture", type=f_number, help="for example 2.8 (leave out to use the camera setting)")
+    f = sub.add_parser("fetch", help="download the newest raws already on the card")
+    f.add_argument("--last", type=int, required=True)
+    k = sub.add_parser("stack", help="stack what has been downloaded")
+    w = sub.add_parser("where", help="RA and Dec of the centre of a session's pictures")
+    for p in (s, f):
+        g = p.add_mutually_exclusive_group()
+        g.add_argument("--darks", dest="kind", action="store_const", const="darks", default="lights",
+                       help="dark frames: lens cap on, same settings as the lights")
+        g.add_argument("--flats", dest="kind", action="store_const", const="flats", default="lights",
+                       help="flat frames: plain, evenly lit, same focus and aperture")
+        g.add_argument("--bias", dest="kind", action="store_const", const="bias", default="lights",
+                       help="bias frames: lens cap on, shortest shutter. Reused between sessions")
+    s.add_argument("--add", action="store_true", help="add to the latest session, not a new one")
+    for p in (r, s, f, k, w):
+        p.add_argument("--session", metavar="NAME", help="use this session; part of its name will do")
+        p.add_argument("--out", help="use exactly this folder, outside the dated sessions")
+    sub.add_parser("sessions", help="list what has been shot")
+    sub.add_parser("presets", help="list the presets")
+    args = ap.parse_args()
+    if getattr(args, "stack", False) or getattr(args, "preview", False):
+        if args.no_download:
+            ap.error(f"--stack and --preview need the files on the {DEVICE}, so leave out --no-download")
+        if not siril_command():
+            ap.error(NO_SIRIL + ", so leave out --stack and --preview")
+    if args.cmd == "run" and args.session:
+        args.resume = True
+    try:
+        if args.cmd not in ("probe", "link", "speed", "trial") and not getattr(args, "out", None):
+            check_storage()
+        if hasattr(args, "session"):
+            args.folder = choose_session(args)
+        presets = load_presets() if args.cmd in ("run", "shoot", "setup") else {}
+    except CameraError as e:
+        sys.exit(f"Stopped: {e}")
+    if args.cmd == "run" and args.resume:
+        if args.preset or args.seconds or args.iso or args.aperture:
+            ap.error("--resume uses the session's own settings, so leave out the preset, "
+                     "--seconds, --iso and --aperture")
+        plans = [x["plan"] for x in read_runs(args.folder) if "plan" in x]
+        if not plans:
+            sys.exit(f"Stopped: {args.folder.name} has nothing to carry on, as 'run' didn't start it")
+        for key in ("seconds", "iso", "aperture", "preset"):
+            setattr(args, key, plans[-1][key])
+        args.plan = plans[-1]
+    if args.cmd in ("run", "shoot", "setup"):
+        seconds = iso = aperture = None
+        preset = {}
+        if args.preset and not getattr(args, "resume", False):
+            if args.preset.lower() not in presets:
+                ap.error(f"no preset called '{args.preset}'. There is: {', '.join(presets)}")
+            preset = presets[args.preset.lower()]
+            seconds, iso, aperture = preset["seconds"], preset["iso"], preset["aperture"]
+            if args.cmd in ("run", "shoot") and args.kind == "lights":
+                args.frames = args.frames or preset["frames"]
+        if args.cmd == "shoot" and not args.preset and not args.seconds:
+            # Darks and extra frames should match what the session already has.
+            same = [r for r in read_runs(args.folder) if r["kind"] == "lights"]
+            if same:
+                seconds, iso, aperture = (same[-1][k] for k in ("seconds", "iso", "aperture"))
+        args.seconds = args.seconds or seconds
+        args.iso = args.iso or iso
+        args.aperture = args.aperture or aperture
+        if args.cmd == "shoot":
+            if args.kind in ("flats", "bias"):
+                args.seconds = 1               # only used for timing: these are very short
+            if args.frames is None:
+                if args.kind == "lights":
+                    ap.error("say how many --frames")
+                args.frames = 15
+        if not args.seconds:
+            ap.error("give a --preset or --seconds")
+        if not 1 <= args.seconds <= 60:
+            ap.error("--seconds must be 1 to 60")
+        if args.cmd == "run":
+            asked = {"lights": args.frames, "darks": args.darks, "flats": args.flats, "bias": args.bias}
+            usual = args.plan["frames"] if args.resume else {k: preset.get(k) for k in KINDS}
+            counts = {k: asked[k] if asked[k] is not None else usual[k] or 0 for k in KINDS}
+            if not counts["lights"]:
+                ap.error("say how many --frames, or add a line such as 'frames = 30' to the preset")
+            if not any(counts[k] for k in KINDS[1:]):
+                sys.exit("Stopped: no darks, flats or bias to take. Either add lines like these to the preset\n"
+                         f"in {DEFAULT_OUT}/{PRESETS_FILE}:\n\n  darks = 10\n  flats = 15\n  bias = 15\n\n"
+                         "or add --darks 10 --flats 15 --bias 15 to the command")
+            if min(counts.values()) < 0:
+                ap.error("a number of frames can't be below 0")
+            args.plan = {"frames": counts, "seconds": args.seconds, "iso": args.iso,
+                         "aperture": args.aperture, "preset": args.preset}
+        if args.cmd == "shoot" and args.frames < 1:
+            ap.error("--frames must be at least 1")
+        if args.cmd in ("run", "shoot"):
+            args.preview_every = 0
+            if args.preview and not (args.live or args.wait):
+                # Send every light if that adds little to each frame, or the frames are long.
+                raw = Courier.SIZE / last_speed()
+                if args.seconds >= 20 or args.seconds >= 4 and raw + 2 - args.seconds <= 6:
+                    args.wait = "overlap"
+                elif raw <= 6 and args.every == 1:
+                    args.wait = "separate"     # too short to send anything during an exposure
+                elif args.every == 1:
+                    args.live, args.preview_every = True, 10
+                else:
+                    args.live = True
+        if args.cmd == "shoot" and args.every < 1:
+            ap.error("--every must be at least 1")
+    try:
+        globals()["cmd_" + args.cmd](Camera(args.camera), args)
+    except CameraError as e:
+        sys.exit(f"\nStopped: {e}")
+    except KeyboardInterrupt:
+        sys.exit("\nStopped.")
+
+
+if __name__ == "__main__":
+    main()

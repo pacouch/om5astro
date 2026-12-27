@@ -1,0 +1,410 @@
+#!/usr/bin/env python3
+"""
+test_om5astro.py - checks om5astro.py against the simulated camera in simcam.py.
+
+  python3 test_om5astro.py                all the tests, several at once
+  python3 test_om5astro.py resume stack   only those with these words in their names
+
+Needs only Python 3. The stacking tests are skipped if Siril isn't installed, and the RA and
+Dec one without solve-field. Everything is done in temporary folders: your photos, presets,
+sessions and Siril settings aren't touched.
+"""
+import os
+import re
+import shutil
+import signal
+import statistics
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+import om5astro
+import simcam
+
+SCRIPT = Path(om5astro.__file__).resolve()
+# Starts the script with its photo folder moved somewhere safe, on a phone as well.
+START = """import sys
+sys.path.insert(0, sys.argv[1])
+import om5astro
+om5astro.DEFAULT_OUT = sys.argv[2]
+sys.argv = ["om5astro.py"] + sys.argv[3:]
+om5astro.main()"""
+QUICK = ["--gap", "0", "--delay", "0", "--no-ping"]
+BIG = (1000, 750)                              # large enough for Siril to line up the stars
+SOLVER = threading.Lock()                      # solve-field always works in /tmp/om5astro, so one at a time
+
+
+class Case(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="om5astro-test-")).resolve()
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.app, self.home, self.photos = self.tmp / "app", self.tmp / "home", self.tmp / "siril"
+        for folder in (self.app, self.home):
+            folder.mkdir()
+        shutil.copy(SCRIPT, self.app)          # it keeps small files beside itself
+        (self.app / "om5astro-shutter.txt").write_text("starttake+view")
+        self.cam = None
+
+    def camera(self, **how):
+        self.cam = simcam.SimCamera(**how)
+        self.addCleanup(self.cam.close)
+        return self.cam
+
+    def start(self, *words):
+        address = self.cam.address if self.cam else "127.0.0.1:9"
+        return subprocess.Popen(
+            [sys.executable, "-B", "-u", "-c", START, str(self.app), str(self.photos), "--camera", address,
+             *map(str, words)], cwd=self.tmp, env={**os.environ, "HOME": str(self.home), "XDG_CONFIG_HOME": ""},
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+
+    def astro(self, *words, typed="", code=0):
+        """Run the script to the end and return what it printed."""
+        job = self.start(*words)
+        try:
+            said = job.communicate(typed, timeout=150)[0]
+        except subprocess.TimeoutExpired:
+            job.kill()
+            self.fail(f"{words} didn't finish. It said:\n{job.communicate()[0]}")
+        self.assertNotIn("Traceback", said)
+        self.assertEqual(job.returncode, code, said)
+        return said
+
+    def session(self):
+        found = [p for p in self.photos.iterdir() if p.is_dir()]
+        self.assertEqual(len(found), 1, found)
+        return found[0]
+
+    def check_files(self, folder):
+        """Every picture taken is in the right folder, whole, and nothing upset the camera."""
+        for name, kind, _ in self.cam.shots:
+            whole = next(v[0] for p, v in self.cam.card.items() if p.endswith(name))
+            self.assertTrue((folder / kind / name).exists(), f"{name} should be in {kind}")
+            self.assertEqual((folder / kind / name).read_bytes(), whole, name)
+        have = [p.name for p in folder.glob("*/*") if p.suffix == ".ORF"]
+        self.assertCountEqual(have, [name for name, _, _ in self.cam.shots])
+        self.check_manners()
+
+    def check_manners(self):
+        self.assertEqual(self.cam.cut, [], "a download was cut short")
+        self.assertEqual(self.cam.unknown, [], "the camera was sent something it doesn't know")
+        self.assertEqual(len(self.cam.asked) and len(self.cam.card), len(self.cam.shots), "the card lost a file")
+
+
+class Shooting(Case):
+    def test_probe_changes_nothing(self):
+        self.camera()
+        self.assertIn("Looks usable", self.astro("probe"))
+        self.assertEqual((self.cam.changed, self.cam.shots), ([], []))
+
+    def test_trial_finds_the_shutter(self):
+        self.camera()
+        memory = self.app / "om5astro-shutter.txt"
+        memory.unlink()
+        self.astro("trial")
+        self.assertEqual(memory.read_text(), "starttake+view")
+        self.assertEqual(len(self.cam.shots), 1)
+
+    def test_run_takes_every_kind_with_its_settings(self):
+        self.camera(lights=2)
+        card = self.tmp / "card"               # as when the photos are kept on an SD card
+        card.mkdir()
+        self.photos.symlink_to(card)
+        self.astro("run", "--seconds", 1, "--iso", 1600, "--aperture", "4", "--frames", 2, "--darks", 2,
+                   "--flats", 2, "--bias", 2, *QUICK, typed="\n" * 4)
+        self.assertEqual(self.cam.kinds(), ["lights"] * 2 + ["darks"] * 2 + ["bias"] * 2 + ["flats"] * 2)
+        for name, kind, had in self.cam.shots:
+            self.assertEqual((had["drivemode"], had["focalvalue"]), ("normal", "4.0"), name)
+            self.assertEqual(had["isospeedvalue"], "1600" if kind in ("lights", "darks") else "200", name)
+            self.assertEqual(had["takemode"], "A" if kind == "flats" else "M", name)
+            if kind != "flats":
+                self.assertEqual(had["shutspeedvalue"], "8000" if kind == "bias" else '1"', name)
+        self.check_files(self.session())
+
+    def test_resume_after_the_script_is_killed(self):
+        self.camera(lights=4)
+        job = self.start("run", "--seconds", 1, "--frames", 4, "--darks", 1, *QUICK)
+        job.stdin.write("\n")
+        job.stdin.flush()
+        end = time.monotonic() + 60
+        while len(self.cam.shots) < 2 and time.monotonic() < end:
+            time.sleep(0.1)
+        job.kill()
+        job.communicate()
+        time.sleep(2)                          # the camera finishes any picture it had started
+        self.assertIn(len(self.cam.shots), (2, 3))
+        self.astro("run", "--resume", *QUICK, typed="\n" * 2)
+        self.assertEqual(self.cam.kinds(), ["lights"] * 4 + ["darks"])
+        self.check_files(self.session())
+
+    def test_ctrl_c_keeps_what_was_taken(self):
+        self.camera()
+        job = self.start("shoot", "--seconds", 1, "--frames", 30, *QUICK)
+        end = time.monotonic() + 60
+        while len(self.cam.shots) < 2 and time.monotonic() < end:
+            time.sleep(0.1)
+        job.send_signal(signal.SIGINT)
+        said = job.communicate(timeout=60)[0]
+        self.assertIn("Stopped early", said)
+        self.assertEqual(job.returncode, 0, said)
+        self.assertLess(len(self.cam.shots), 5)
+        self.check_files(self.session())
+
+    def test_downloads_while_the_shutter_is_open(self):
+        self.camera()
+        self.astro("shoot", "--seconds", 4, "--frames", 3, "--wait", *QUICK)
+        self.assertTrue(any(opened for _, opened in self.cam.sent), self.cam.sent)
+        self.assertCountEqual([name for name, _ in self.cam.sent], [name for name, _, _ in self.cam.shots])
+        self.check_files(self.session())
+
+
+class Trouble(Case):
+    def test_card_out(self):
+        self.camera()
+        self.photos.symlink_to(self.tmp / "no-card" / "siril")
+        for words in (["shoot", "--seconds", 1, "--frames", 2], ["run", "--preset", "untracked"],
+                      ["setup", "--preset", "untracked"], ["fetch", "--last", 1], ["stack"], ["where"],
+                      ["sessions"], ["presets"]):
+            with self.subTest(words[0]):
+                self.assertIn("Is the SD card in?", self.astro(*words, code=1))
+        self.assertEqual(self.cam.asked, [])
+        other = self.tmp / "elsewhere"         # --out doesn't use the card
+        other.mkdir()
+        self.assertNotIn("SD card", self.astro("stack", "--out", other, code=1))
+
+    def test_link_lost_during_a_frame(self):
+        self.camera(vanish_at=2)
+        said = self.astro("shoot", "--seconds", 1, "--frames", 3, *QUICK)
+        self.assertIn("Lost the camera", said)
+        self.assertIn("Connected again", said)
+        # The lost frame may or may not have been saved, so one extra is right, and more would not be.
+        self.assertEqual(len(self.cam.shots), 4)
+        after = [a for a in self.cam.asked if "starttake" in a or "imglist" in a or "cammode" in a]
+        presses = [i for i, a in enumerate(after) if "starttake" in a]
+        self.assertGreater(presses[2] - presses[1], 1, "the shutter command was sent again blindly")
+        self.check_files(self.session())
+
+    def test_broken_download_starts_again(self):
+        self.camera(break_download=True)
+        said = self.astro("shoot", "--seconds", 1, "--frames", 2, *QUICK)
+        self.assertIn("starting it again", said)
+        self.assertEqual(list(self.photos.glob("*/*/*.part")), [])
+        self.check_files(self.session())
+
+    def test_flats_refused_then_skipped(self):
+        self.camera(lights=1, refuse_mode_a=True)
+        said = self.astro("run", "--seconds", 1, "--frames", 1, "--flats", 2, "--bias", 1, *QUICK,
+                          typed="\n" * 3, code=1)
+        self.assertIn("run --resume", said)
+        self.astro("run", "--resume", *QUICK, typed="s\n")
+        self.assertEqual(self.cam.kinds(), ["lights", "bias"])
+        self.check_files(self.session())
+
+
+class Pieces(Case):
+    def presets(self, text):
+        self.photos.mkdir()
+        (self.photos / "presets.txt").write_text(text)
+
+    def test_starter_presets_are_written_once(self):
+        self.assertIn("tracked300", self.astro("presets"))
+        path = self.photos / "presets.txt"
+        path.write_text("[samyang135]\nseconds = 30\niso = 800\n")
+        said = self.astro("presets")
+        self.assertIn("samyang135: 30s ISO 800", said)
+        self.assertNotIn("tracked300", said)
+
+    def test_bad_presets_are_explained(self):
+        self.presets("[a]\nseconds = 90\n")
+        self.assertIn("'seconds' must be 1 to 60", self.astro("presets", code=1))
+        (self.photos / "presets.txt").write_text("[a]\nseconds = 8\napature = 2\n")
+        self.assertIn("'apature' isn't a setting", self.astro("presets", code=1))
+
+    def test_apertures(self):
+        self.assertEqual([om5astro.f_number(x) for x in ("4", "f4", "F/4.0", "2.8", "11")],
+                         ["4.0", "4.0", "4.0", "2.8", "11"])
+
+    def test_next_file_name(self):
+        courier = om5astro.Courier(None, None, 1)
+        today = "123456789ABC"[time.localtime().tm_mon - 1] + time.strftime("%d")
+        courier.last = "/DCIM/100OMSYS/P1010041.ORF"
+        self.assertEqual(courier.next_name(), f"/DCIM/100OMSYS/P{today}0042.ORF")
+        courier.last = "/DCIM/100OMSYS/P1019999.ORF"
+        self.assertIsNone(courier.next_name())
+
+
+# ---- Siril -----------------------------------------------------------------
+
+def read_fits(path):
+    """(width, height, the green pixels) of a 16-bit colour FITS file."""
+    data = path.read_bytes()
+    head, at = {}, 0
+    while "END" not in head:
+        for i in range(at, at + 2880, 80):
+            line = data[i:i + 80].decode("latin-1")
+            head[line[:8].strip()] = line[10:].split("/")[0].strip()
+        at += 2880
+    if head["BITPIX"] != "16" or head["NAXIS"] != "3":
+        raise ValueError(f"unexpected FITS: BITPIX {head['BITPIX']}, NAXIS {head['NAXIS']}")
+    w, h = int(head["NAXIS1"]), int(head["NAXIS2"])
+    start = at + w * h * 2
+    return w, h, struct.unpack(f">{w * h}h", data[start:start + w * h * 2])
+
+
+@unittest.skipUnless(om5astro.siril_command(), "Siril isn't installed")
+class Siril(Case):
+    def siril_settings(self):
+        return {p.name: p.read_text() for p in (self.home / ".config" / "siril").glob("*.ini")}
+
+    def own_settings(self):
+        """Give this test's home folder a Siril set to 32 bits, as yours may be."""
+        if not shutil.which("siril-cli"):
+            return {}                          # on a phone it lives in Ubuntu, out of reach
+        script = self.tmp / "own.ssf"
+        script.write_text("requires 1.2.0\nset32bits\nclose\n")
+        subprocess.run(["siril-cli", "-d", str(self.tmp), "-s", str(script)], check=True, timeout=60,
+                       env={**os.environ, "HOME": str(self.home), "XDG_CONFIG_HOME": ""},
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        found = self.siril_settings()
+        self.assertTrue(any("force_16bit=false" in text for text in found.values()), found)
+        return found
+
+    def fill(self, **counts):
+        """A session that has already been shot."""
+        folder, n = self.photos / "2026-01-02_2200_test", 0
+        for kind in ("lights", "darks", "flats", "bias"):
+            (folder / kind).mkdir(parents=True)
+            for _ in range(counts.get(kind, 0)):
+                n += 1
+                (folder / kind / f"P102{n:04d}.ORF").write_bytes(simcam.picture(kind, n, BIG))
+        return folder
+
+    def test_stack(self):
+        before = self.own_settings()
+        folder = self.fill(lights=6, darks=4, flats=4, bias=4)
+        said = self.astro("stack")
+        self.assertIn("6 lights with 4 darks, 4 flats, 4 bias", said)
+        self.assertIn("6 registered", said)
+        self.assertFalse((folder / "process").exists(), "temporary files were left behind")
+        self.assertEqual(self.siril_settings(), before, "Siril's own settings were changed")
+
+        w, h, green = read_fits(folder / "result.fit")
+        self.assertEqual((w, h), BIG)
+
+        def patch(x, y):
+            """The brightness of the sky around here. FITS rows start at the bottom."""
+            return statistics.median(v for row in range(y - 20, y + 20)
+                                     for v in green[(h - 1 - row) * w + x - 20:(h - 1 - row) * w + x + 20])
+        sky = statistics.median(green)
+        grain = 1.48 * statistics.median(abs(v - sky) for v in green)
+        corners = max(abs(patch(x, y) - patch(w // 2, h // 2))
+                      for x, y in ((40, 40), (w - 40, 40), (40, h - 40), (w - 40, h - 40)))
+        self.assertLess(corners, 2 * grain, "the corners are still dark")
+
+        trail = max(statistics.median(green[(h - 1 - y) * w + x] for x in range(20, w - 20)
+                                      if 0 <= (y := simcam.trail_at(x) + off) < h)
+                    for off in range(-12, 13)) - sky       # the tracker slips, so it could be a little way off
+        self.assertLess(trail, 2 * grain, "the satellite trail is still there")
+
+        near = bytearray(w * h)
+        for x, y, _ in simcam.star_places(BIG):
+            for row in range(max(0, int(y) - 14), min(h, int(y) + 26)):
+                left, right = max(0, int(x) - 14), min(w, int(x) + 30)
+                if left < right:
+                    near[row * w + left:row * w + right] = b"\1" * (right - left)
+        # The edges aren't covered by every light, so they are left out.
+        hot = sum(1 for y in range(20, h - 20) for x in range(20, w - 20)
+                  if green[(h - 1 - y) * w + x] > sky + 10 * grain and not near[y * w + x])
+        self.assertLess(hot, 100, "there are still hot pixels")
+
+    @unittest.skipUnless(om5astro.has_solver(), "solve-field isn't installed")
+    def test_where(self):
+        before = self.own_settings()
+        self.fill(lights=1)
+        with SOLVER:
+            said = self.astro("where")
+        at = re.search(r"RA (\d+)h (\d+)m (\d+)s, Dec ([+-]?\d+)\D+(\d+)' (\d+)", said)
+        self.assertTrue(at, said)
+        ra = 15 * (int(at[1]) + int(at[2]) / 60 + int(at[3]) / 3600)
+        dec = abs(int(at[4])) + int(at[5]) / 60 + int(at[6]) / 3600
+        self.assertAlmostEqual(ra, simcam.RA, delta=0.03)
+        self.assertAlmostEqual(-dec, simcam.DEC, delta=0.03)
+        self.assertEqual(self.siril_settings(), before, "Siril's own settings were changed")
+
+    def test_preview_while_shooting(self):
+        before = self.own_settings()
+        self.camera(size=BIG)
+        said, stacked = [], None
+        with SOLVER:
+            job = self.start("shoot", "--seconds", 3, "--frames", 25, "--wait", "--preview", *QUICK)
+            for line in job.stdout:            # stop as soon as it has stacked some, however slow this computer is
+                said.append(line)
+                if not stacked:
+                    stacked = re.search(r"Preview: ([2-9]|\d\d) of \1 lights in live.jpg, stars about \d", line)
+                    if stacked:
+                        job.send_signal(signal.SIGINT)
+            code = job.wait(60)
+            job.stdin.close()
+            job.stdout.close()
+        said = "".join(said)
+        self.assertNotIn("Traceback", said)
+        self.assertTrue(stacked, said)
+        self.assertEqual(code, 0, said)
+        folder = self.session()
+        self.assertTrue((folder / "live.jpg").exists())
+        self.assertFalse((folder / "quick").exists(), "temporary files were left behind")
+        self.assertEqual(self.siril_settings(), before, "Siril's own settings were changed")
+        self.check_files(folder)
+
+
+# ---- running several at once -----------------------------------------------
+
+def each(suite):
+    for item in suite:
+        if isinstance(item, unittest.TestSuite):
+            yield from each(item)
+        else:
+            yield item
+
+
+def main():
+    words = [w.lower() for w in sys.argv[1:]]
+    if any(w.startswith("-") for w in words):
+        sys.exit(__doc__.strip())
+    tests = [t for t in each(unittest.defaultTestLoader.loadTestsFromModule(sys.modules["__main__"]))
+             if not words or any(w in t.id().lower() for w in words)]
+    if not tests:
+        sys.exit("No test has that in its name")
+    # Most of the time goes on waiting for the camera, so several can share a small computer.
+    # The slowest go first, so that none is left running alone at the end.
+    slow = ("test_run", "test_preview", "test_resume", "test_stack")
+    tests.sort(key=lambda t: next((i for i, s in enumerate(slow) if s in t.id()), len(slow)))
+    began, problems, skipped = time.monotonic(), 0, 0
+
+    def go(test):
+        start, result = time.monotonic(), unittest.TestResult()
+        test.run(result)
+        return test, result, time.monotonic() - start
+
+    with ThreadPoolExecutor(6) as pool:
+        for test, result, took in pool.map(go, tests):
+            name = test.id().split(".", 1)[1]
+            bad = result.failures + result.errors
+            word = "FAILED" if bad else "skipped" if result.skipped else "ok"
+            print(f"{word:8}{name} ({result.skipped[0][1] if result.skipped else f'{took:.0f}s'})", flush=True)
+            for _, why in bad:
+                print("    " + why.strip().replace("\n", "\n    "), flush=True)
+            problems, skipped = problems + bool(bad), skipped + bool(result.skipped)
+    print(f"\n{len(tests) - problems - skipped} passed, {problems} failed, {skipped} skipped, "
+          f"in {time.monotonic() - began:.0f}s")
+    sys.exit(1 if problems else 0)
+
+
+if __name__ == "__main__":
+    main()
