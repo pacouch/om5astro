@@ -6,6 +6,8 @@ One command takes a whole astrophotography session: lights, darks, bias and flat
 
 It never deletes anything from the camera's card.
 
+This is an unofficial project. It isn't made, approved or supported by OM Digital Solutions, the maker of the camera.
+
 This page has the basics. The [full documentation](docs/index.md) covers the rest.
 
 ## What you need

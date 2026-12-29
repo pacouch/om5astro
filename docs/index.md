@@ -10,6 +10,8 @@ astro run --preset tracked300 --name orion --preview --stack
 
 It takes the lights, darks, bias and flats in turn, and tells you when to put the lens cap on or cover the lens. It never deletes anything from the camera's card.
 
+This is an unofficial project. It isn't made, approved or supported by OM Digital Solutions, the maker of the camera.
+
 ## Where to start
 
 1. [Install](install.md) it on a laptop or phone.
