@@ -99,6 +99,7 @@ It makes `comet.fit` and `comet.jpg`, and leaves the ordinary stack alone. The t
 | `fetch --last 5` | Downloads the newest 5 raws on the card |
 | `stack` | Stacks the latest session |
 | `stack --comet` | Stacks it lined up on a comet instead of the stars |
+| `stack --drizzle` | Makes a picture 1.5 times larger, for very sharp stars |
 | `where` | RA and Dec of the centre of the latest session's pictures |
 | `distance M31` | How far that is from a target, and which way |
 | `dials --preset tracked300` | Measures the dials of a geared head, once, so that `distance` can say how far to turn them |

@@ -24,6 +24,7 @@ om5astro.py - shoot, download and stack star frames from an OM SYSTEM OM-5 over 
   python3 om5astro.py stack                             (the latest session)
   python3 om5astro.py stack --session orion
   python3 om5astro.py stack --comet                     (lined up on a comet, not the stars)
+  python3 om5astro.py stack --drizzle                   (larger, with finer detail)
   python3 om5astro.py where                             (RA and Dec of the latest session)
   python3 om5astro.py distance M31                      (how far that is from a target)
   python3 om5astro.py dials --preset tracked300         (measure a geared head, once)
@@ -1855,6 +1856,23 @@ def show_place(ra, dec):
             f"{'-' if dec < 0 else '+'}{seconds // 3600:02d}\u00b0 {seconds // 60 % 60:02d}' {seconds % 60:02d}\"")
 
 
+def read_alignment(seq, count):
+    """A Siril .seq file's text, its reference light, and the nine numbers of each light that carry its pixels to
+    where they are in the reference light, all 0 if it couldn't be lined up."""
+    text = seq.read_text()
+    reference = re.search(r"^S '.*?'(?: -?\d+){4} (\d+)", text, re.M)
+    lines = re.findall(r"^R\S+ .*H (.+)$", text, re.M)
+    if not reference or len(lines) != count:
+        raise CameraError(f"couldn't read Siril's alignment in {seq}")
+    return text, int(reference[1]), [[float(v) for v in line.split()] for line in lines]
+
+
+def carried(h, at):
+    """Where nine such numbers put a light's (x, y)."""
+    x, y, w = (h[i] * at[0] + h[i + 1] * at[1] + h[i + 2] for i in (0, 3, 6))
+    return x / w, y / w
+
+
 class Comet:
     """Where the comet was at the first and last lights, for lining the lights up on it."""
     def __init__(self, folder, lights):
@@ -1913,20 +1931,9 @@ class Comet:
     def follow(self, seq):
         """Add the comet's movement to Siril's star alignment, so the comet stays still instead of the stars.
 
-        Siril has no command for this. Each R line of its .seq file ends with the nine numbers that
-        carry a light's pixels to where they are in the reference light, all 0 if it couldn't be lined up.
+        Siril has no command for this, so it is done in its .seq file.
         """
-        text = seq.read_text()
-        reference = re.search(r"^S '.*?'(?: -?\d+){4} (\d+)", text, re.M)
-        lines = list(re.finditer(r"^(R\S+ .*H )(.+)$", text, re.M))
-        if not reference or len(lines) != len(self.lights):
-            raise CameraError(f"couldn't read Siril's alignment in {seq}")
-        carry = [[float(v) for v in line[2].split()] for line in lines]
-
-        def carried(h, at):
-            x, y, w = (h[i] * at[0] + h[i + 1] * at[1] + h[i + 2] for i in (0, 3, 6))
-            return x / w, y / w
-
+        text, reference, carry = read_alignment(seq, len(self.lights))
         paths = []                             # from its first place to its last, by each solved light
         for light, ends in self.paths:
             h = carry[self.lights.index(light)]
@@ -1938,7 +1945,7 @@ class Comet:
                               "can't be followed")
         across, down = (sum(p[i] for p in paths) / len(paths) for i in (0, 1))
         start, whole = self.times[self.first][0], self.times[self.last][0] - self.times[self.first][0]
-        still = self.times[int(reference[1])][0]
+        still = self.times[reference][0]
         for n, h in enumerate(carry):
             gone = (self.times[n][0] - still) / whole
             for i in range(3):
@@ -1947,6 +1954,48 @@ class Comet:
         numbers = iter(carry)
         seq.write_text(re.sub(r"^(R\S+ .*H ).+$", lambda line: line[1] + " ".join(f"{v:.9g}" for v in next(numbers)),
                               text, flags=re.M))
+
+
+DRIZZLE = 1.5                                  # how many times larger a drizzled picture is, each way
+
+
+def check_drizzle(lights, darks):
+    """Stop now if the lights can't be drizzled, or Siril is too old or would run out of memory partway."""
+    if len(darks) < 3:                         # it lined simulated lights up on their hot pixels instead
+        raise CameraError(f"--drizzle needs at least 3 darks, found {len(darks)}. Without them Siril can take hot pixels for stars")
+    version = re.search(r"(\d+)\.(\d+)[.\d]*", output([*siril_command(), "--version"]))
+    if not version or (int(version[1]), int(version[2])) < (1, 4):
+        raise CameraError("--drizzle needs Siril 1.4 or newer" + (f", and this is {version[0]}" if version else ""))
+    try:
+        free = int(re.search(r"^MemAvailable: +(\d+)", Path("/proc/meminfo").read_text(), re.M)[1]) * 1024 / 1e9
+    except (OSError, TypeError):
+        return                                 # not Linux, so leave it to Siril
+    if free < 1.6 and lights[0].stat().st_size > 5e6:      # Siril asks for 1.4 GB, out of 90% of what is free
+        raise CameraError(f"--drizzle needs about 1.6 GB of free memory, and there is {free:.1f} GB. "
+                          "Close some programs, such as a web browser, and try again")
+
+
+def gaps(carry, size):
+    """The share of a drizzled picture, 0 to 1, that no light has a red pixel for. It is the same for blue.
+
+    Only 1 pixel in 4 is red, in a pattern that repeats every 2 pixels, so the lights have to be shifted by
+    different parts of 2 pixels to cover everything. This looks at 9 places, as the sky may turn a little too.
+    """
+    missed = tried = 0
+    for at in ((x * size[0], y * size[1]) for x in (0.1, 0.5, 0.9) for y in (0.1, 0.5, 0.9)):
+        shifts = [(x - at[0], y - at[1]) for x, y in (carried(h, at) for h in carry if h[8])]
+        for i in range(64):
+            x, y = i % 8 / 4, i // 8 / 4
+            tried += 1
+            missed += not any((x - a) % 2 < 1 and (y - b) % 2 < 1 for a, b in shifts)
+    return missed / tried
+
+
+def fits_size(path):
+    """(width, height) of a FITS file."""
+    with open(path, "rb") as f:
+        head = f.read(2880).decode("latin-1")
+    return tuple(int(re.search(rf"^.*?{name} *= *(\d+)", head)[1]) for name in ("NAXIS1", "NAXIS2"))
 
 
 def siril_steps(out, work, script, steps, log="w"):
@@ -1980,10 +2029,14 @@ def cmd_stack(cam, args):
         print("Flats need at least 3 bias frames to work, and there are none yet, so stacking\n"
               "without the flats. To fix it: shoot --bias, then stack again")
     free = shutil.disk_usage(out).free / 1e9
-    if free < 0.3 * len(lights):
-        raise CameraError(f"about {0.3 * len(lights):.0f} GB free space needed, {free:.0f} GB available")
+    drizzle = getattr(args, "drizzle", False)
+    room = (0.55 if drizzle else 0.3) * len(lights)
+    if free < room:
+        raise CameraError(f"about {room:.0f} GB free space needed, {free:.0f} GB available")
+    if drizzle:
+        check_drizzle(lights, darks)
     comet = Comet(out, lights) if getattr(args, "comet", False) else None
-    name, picture = ("comet", "comet") if comet else ("result", "preview")
+    name, picture = ("comet", "comet") if comet else ("drizzle", "drizzle") if drizzle else ("result", "preview")
 
     steps = ["requires 1.2.0", "set16bits"]
     if use_darks:
@@ -1997,8 +2050,9 @@ def cmd_stack(cam, args):
     # A dark already contains the bias, so only one of the two is taken off the lights.
     fix = (" -dark=dark_stacked -cc=dark" if use_darks else " -bias=bias_stacked" if bias else "") \
         + (" -flat=flat_stacked -equalize_cfa" if bias else "")
+    # To drizzle, the colours have to stay in their mosaic.
     steps += ["cd lights", "convert light -out=../process", "cd ../process",
-              f"calibrate light{fix}{' -cfa' if fix else ''} -debayer"]
+              f"calibrate light{fix}{' -cfa' if fix else ''}{'' if drizzle else ' -debayer'}"]
     finish = [f"stack r_pp_light rej 3 3 -norm=addscale -fastnorm -output_norm -out=../{name}",
               "cd ..", f"load {name}", "autostretch", f"savejpg {picture} 95", "close"]
     work = out / "process"                     # only ever holds Siril's temporary files
@@ -2007,7 +2061,7 @@ def cmd_stack(cam, args):
     work.mkdir()
     extras = ([f"{len(darks)} darks"] if use_darks else []) + \
              ([f"{flats} flats", f"{count_raws(bias)} bias"] if bias else [])
-    print(f"Stacking {out.name}{' on the comet' if comet else ''}: {len(lights)} lights"
+    print(f"Stacking {out.name}{' on the comet' if comet else ' with drizzle' if drizzle else ''}: {len(lights)} lights"
           + (f" with {', '.join(extras)}" if extras else ""), flush=True)
     began = time.monotonic()
     if comet:
@@ -2015,6 +2069,18 @@ def cmd_stack(cam, args):
         comet.follow(work / "pp_light_.seq")
         siril_steps(out, work, work / "comet.ssf",
                     ["requires 1.2.0", "set16bits", "cd process", "seqapplyreg pp_light", *finish], log="a")
+    elif drizzle:
+        said = siril_steps(out, work, work / "align.ssf", steps + ["register pp_light -2pass", "close"])
+        _, _, carry = read_alignment(work / "pp_light_.seq", len(lights))
+        missed = gaps(carry, fits_size(work / "pp_light_00001.fit"))
+        if missed > 0.05:
+            shutil.rmtree(work, ignore_errors=True)
+            raise CameraError(f"these lights can't be drizzled, as about {missed:.0%} of the colours would have gaps. It needs "
+                              "20 or more lights,\nwith the stars on slightly different pixels in each. Next time, nudge "
+                              "the aim a little every few lights.\nThey will still stack without --drizzle")
+        siril_steps(out, work, work / "drizzle.ssf",
+                    ["requires 1.4.0", "set16bits", "cd process",
+                     f"seqapplyreg pp_light -drizzle -scale={DRIZZLE} -pixfrac=1.0 -kernel=square", *finish], log="a")
     else:
         said = siril_steps(out, work, out / "stack.ssf", steps + ["register pp_light", *finish])
     for line in said.splitlines():
@@ -2074,7 +2140,11 @@ def main():
     f = sub.add_parser("fetch", help="download the newest raws already on the card")
     f.add_argument("--last", type=int, required=True)
     k = sub.add_parser("stack", help="stack what has been downloaded")
-    k.add_argument("--comet", action="store_true",
+    g = k.add_mutually_exclusive_group()
+    g.add_argument("--drizzle", action="store_true",
+                   help=f"make a picture {DRIZZLE:g} times larger, with finer detail, called drizzle.fit and drizzle.jpg. "
+                        "Needs darks, 20 or more lights that are slightly shifted from each other, and Siril 1.4")
+    g.add_argument("--comet", action="store_true",
                    help="line the lights up on a comet instead of the stars. Asks for its RA and Dec at "
                         "the first and last lights, and makes comet.fit and comet.jpg")
     w = sub.add_parser("where", help="RA and Dec of the centre of a session's pictures")

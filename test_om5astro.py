@@ -409,6 +409,43 @@ class Pieces(Case):
             self.assertEqual(om5astro.dial_turns(cygnus, cygnus), [])
             self.assertIn("by hand", om5astro.dial_turns((0, 0), (20, 0))[0])
 
+    def test_gaps_in_a_drizzle(self):
+        def gaps(*shifts):
+            return om5astro.gaps([[1, 0, x, 0, 1, y, 0, 0, 1] for x, y in shifts], (5240, 3912))
+
+        self.assertEqual(gaps((0, 0)), 0.75)                   # 1 pixel in 4 is red
+        self.assertEqual(gaps(*[(6, -4)] * 30), 0.75)          # whole mosaics apart, so no help
+        self.assertEqual(gaps((0, 0), (1, 0)), 0.5)
+        self.assertEqual(gaps((0, 0), (1, 0), (0, 1), (1, 1)), 0)
+        self.assertEqual(gaps((8, 2), (3, -4), (-6, 5), (1, 7)), 0)
+        self.assertGreater(gaps(*[(n / 10, n / 60) for n in range(24)]), 0.2)      # drifting one way isn't enough
+        still = [1, 0, 0, 0, 1, 0, 0, 0, 1]
+        self.assertEqual(om5astro.gaps([still, [0] * 9], (5240, 3912)), 0.75)      # one that couldn't be lined up
+        turned = [math.cos(0.001), -math.sin(0.001), 0, math.sin(0.001), math.cos(0.001), 0, 0, 0, 1]
+        self.assertLess(om5astro.gaps([still, turned], (5240, 3912)), 0.75)        # the shift differs across the picture
+
+    def test_when_drizzle_is_refused(self):
+        lights, darks = [self.tmp / "big.ORF"], [None] * 3
+        with open(lights[0], "wb") as f:
+            f.truncate(18_000_000)
+
+        def refused(version, free, darks=darks):
+            with unittest.mock.patch.object(om5astro, "output", return_value=version), \
+                    unittest.mock.patch.object(om5astro, "siril_command", return_value=["siril-cli"]), \
+                    unittest.mock.patch.object(Path, "read_text", return_value=f"MemFree: 1 kB\nMemAvailable:  {free} kB\n"):
+                try:
+                    om5astro.check_drizzle(lights, darks)
+                except om5astro.CameraError as e:
+                    return str(e)
+            return ""
+
+        self.assertEqual(refused("siril 1.4.6", 1_900_000), "")
+        self.assertEqual(refused("siril 2.0.0", 1_900_000), "")
+        self.assertIn("this is 1.2.1", refused("siril 1.2.1", 1_900_000))
+        self.assertIn("needs Siril 1.4", refused("", 1_900_000))
+        self.assertIn("there is 0.4 GB", refused("siril 1.4.6", 400_000))
+        self.assertIn("found 2", refused("siril 1.4.6", 1_900_000, darks[:2]))
+
     def test_names_of_objects(self):
         new = "name,ra,dec,diameter,mag,alias\nM42,83.81817,-5.390222,66,4,Orion nebula/NGC1976/Sh2-281\nSh2-50,276.37668,-14.711743,"
         old = "Code;RA;N/S;DEC;Diameter;mag;Name;Alias;\nM42;5.587878;-;5.390222;66;4;Orion nebula;NGC1976/Sh2-281;\n" \
@@ -449,8 +486,8 @@ class Pieces(Case):
 
 # ---- Siril -----------------------------------------------------------------
 
-def read_fits(path):
-    """(width, height, the green pixels) of a 16-bit colour FITS file."""
+def read_fits(path, layer=1):
+    """(width, height, the pixels of one colour) of a 16-bit colour FITS file. 0 is red, 1 green and 2 blue."""
     data = path.read_bytes()
     head, at = {}, 0
     while "END" not in head:
@@ -461,7 +498,7 @@ def read_fits(path):
     if head["BITPIX"] != "16" or head["NAXIS"] != "3":
         raise ValueError(f"unexpected FITS: BITPIX {head['BITPIX']}, NAXIS {head['NAXIS']}")
     w, h = int(head["NAXIS1"]), int(head["NAXIS2"])
-    start = at + w * h * 2
+    start = at + w * h * 2 * layer
     return w, h, struct.unpack(f">{w * h}h", data[start:start + w * h * 2])
 
 
@@ -530,6 +567,50 @@ class Siril(Case):
         hot = sum(1 for y in range(20, h - 20) for x in range(20, w - 20)
                   if green[(h - 1 - y) * w + x] > sky + 10 * grain and not near[y * w + x])
         self.assertLess(hot, 100, "there are still hot pixels")
+
+    def test_drizzle(self):
+        """Twelve lights, shifted so that between them the red and blue pixels cover everything."""
+        version = re.search(r"(\d+)\.(\d+)", om5astro.output([*om5astro.siril_command(), "--version"]))
+        if not version or (int(version[1]), int(version[2])) < (1, 4):
+            self.skipTest("this Siril is too old to drizzle")
+        before = self.own_settings()
+        folder = self.fill(darks=4)
+        shifts = [(n % 4 * 2.5, n // 4 * 2.67) for n in range(12)]
+
+        def add(some):
+            for n in some:
+                (folder / "lights" / f"P101{n:04d}.ORF").write_bytes(
+                    simcam.picture("lights", 10 + n, BIG, slip=shifts[n], blur=0.8))
+        (folder / "result.fit").write_text("the ordinary stack")
+        add(range(3))
+        said = self.astro("stack", "--drizzle", code=1)
+        self.assertRegex(said, r"can't be drizzled, as about \d\d% of the colours would have gaps")
+        self.assertFalse((folder / "process").exists(), "temporary files were left behind")
+        add(range(3, 12))
+        said = self.astro("stack", "--drizzle")
+        self.assertIn("with drizzle: 12 lights with 4 darks", said)
+        self.assertIn("12 registered", said)
+        self.assertEqual((folder / "result.fit").read_text(), "the ordinary stack")
+        self.assertEqual(sorted(p.name for p in folder.iterdir()), [
+            "bias", "darks", "drizzle.fit", "drizzle.jpg", "flats", "lights", "result.fit", "siril.log"])
+        self.assertEqual(self.siril_settings(), before, "Siril's own settings were changed")
+
+        edge = 30
+        for layer, colour in enumerate(("red", "green", "blue")):
+            w, h, light = read_fits(folder / "drizzle.fit", layer)
+            self.assertEqual((w, h), (1500, 1125))
+            sky = statistics.median(light)
+            grain = 1.48 * statistics.median(abs(v - sky) for v in light)
+            inside = [v for row in range(edge, h - edge) for v in light[row * w + edge:(row + 1) * w - edge]]
+            self.assertEqual(inside.count(-32768), 0, f"there are gaps in the {colour}")
+            # Every star is there and in its place, whichever light the others were lined up with.
+            stars = [(x, y) for x, y, bright in simcam.star_places(BIG)
+                     if bright > 500 and 50 < x < BIG[0] - 50 and 50 < y < BIG[1] - 50]
+
+            def seen(x, y):
+                column, row = round(x * 1.5 + 0.25), h - 1 - round(y * 1.5 + 0.25)
+                return max(light[r * w + c] for r in range(row - 1, row + 2) for c in range(column - 1, column + 2)) > sky + 8 * grain
+            self.assertTrue(any(all(seen(x + a, y + b) for x, y in stars) for a, b in shifts), f"{colour} stars are missing")
 
     @unittest.skipUnless(om5astro.has_solver(), "solve-field isn't installed")
     def test_comet(self):
@@ -661,7 +742,7 @@ def main():
         sys.exit("No test has that in its name")
     # Most of the time goes on waiting for the camera, so several can share a small computer.
     # The slowest go first, so that none is left running alone at the end.
-    slow = ("test_run", "test_preview", "test_resume", "test_autofocus_noticed", "test_autofocus_left", "test_comet", "test_stack", "test_dials")
+    slow = ("test_run", "test_preview", "test_resume", "test_autofocus_noticed", "test_autofocus_left", "test_comet", "test_stack", "test_dials", "test_drizzle")
     tests.sort(key=lambda t: next((i for i, s in enumerate(slow) if s in t.id()), len(slow)))
     began, problems, skipped = time.monotonic(), 0, 0
 

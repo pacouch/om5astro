@@ -145,5 +145,6 @@ om5astro/
     live.jpg                   the rough stack so far, with --preview
     preview.jpg, result.fit    the finished stack
     comet.jpg, comet.fit       the stack lined up on a comet
+    drizzle.jpg, drizzle.fit   the larger stack made with --drizzle
     where.txt                  where the camera was pointing
 ```

@@ -52,6 +52,30 @@ For a sharp comet:
 
 Your answers are kept in `comet.txt`, so next time you can press Enter to use them again.
 
+## A larger picture with drizzle
+
+```bash
+astro stack --drizzle
+```
+
+Drizzle makes a picture 1.5 times larger each way. You get `drizzle.jpg` and `drizzle.fit`, and the ordinary stack is left alone, so you can compare them.
+
+**The gain is small.** It can show a little more detail when the stars are very sharp, less than about 2 pixels wide in a raw. With softer stars it adds nothing but size, and it always adds some grain. Try the ordinary stack first.
+
+It needs:
+
+- **Siril 1.4 or newer.** `siril-cli --version` says which you have.
+- **At least 3 darks**, or hot pixels can be taken for stars.
+- **20 or more lights that are slightly shifted from each other.** If the stars fall on the same pixels every time, or drift in one straight line, there would be gaps in the colours, and the script says so and stops.
+- **About 1.6 GB of free memory**, and 0.5 GB of disk space for each light while it works. Close your web browser first on a small laptop.
+
+To shift the lights, shoot in batches and nudge the aim a little between them, by any small amount in any direction:
+
+```bash
+astro shoot --preset tracked300 --frames 5 --name m31
+astro shoot --preset tracked300 --frames 5 --add
+```
+
 ## Where the camera was pointing
 
 ```bash

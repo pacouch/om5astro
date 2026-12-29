@@ -117,19 +117,20 @@ def background(kind, size):
     return out
 
 
-def picture(kind, n, size, when=None, comet=False, cloud=False, aim=(RA, DEC)):
-    """Frame number n, as the bytes of a raw file."""
+def picture(kind, n, size, when=None, comet=False, cloud=False, aim=(RA, DEC), slip=None, blur=1.5):
+    """Frame number n, as the bytes of a raw file. slip is how many pixels it is shifted by, and blur the size of its stars."""
     when = when or datetime.now()
     w, h = size
     out = background(kind, size)[:]
     if kind == "lights" and not cloud:
         through = glass(size)
+        slip = slip or (SLIP[0] * (n // 5), SLIP[1] * (n // 5))
         for x, y, bright in star_places(size, aim) + ([(*place(*comet_at(when), size, aim), 900)] if comet else []):
-            x, y = x + SLIP[0] * (n // 5), y + SLIP[1] * (n // 5)
+            x, y = x + slip[0], y + slip[1]
             for py in range(max(0, int(y) - 6), min(h, int(y) + 8)):
                 for px in range(max(0, int(x) - 6), min(w, int(x) + 8)):
                     i = py * w + px
-                    out[i] += int(bright * through[i] * math.exp(-((px - x) ** 2 + (py - y) ** 2) / 4.5))
+                    out[i] += int(bright * through[i] * math.exp(-((px - x) ** 2 + (py - y) ** 2) / (2 * blur ** 2)))
         if n == TRAIL:
             for x in range(w):
                 for y in range(trail_at(x) - 1, trail_at(x) + 2):
