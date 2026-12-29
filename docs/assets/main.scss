@@ -1,0 +1,8 @@
+---
+# The site's style: the theme's own, with wide tables made to scroll on a phone
+---
+@import "minima";
+
+@media (max-width: 600px) {
+  main table { display: block; overflow-x: auto; }
+}

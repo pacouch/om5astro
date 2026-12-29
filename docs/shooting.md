@@ -39,7 +39,7 @@ Distance: 2.72° in all
 Move:     down 46% of the picture's height and left 10% of its width
 ```
 
-- **The target** can be a Messier, NGC, IC or Sh2 name, or a position such as `05:35:17.3 -05:23:28`. Leave it out and the script asks for it, which is the easiest way to paste a position with ° ' and " in it.
+- **The target** can be a Messier, NGC, IC or Sh2 name, or a position such as `05:35:17.3 -05:23:28`. Leave it out and the script asks for it, which is the easiest way to paste a position with `°`, `'` and `"` in it.
 - **RA and Dec** are the target's minus the centre's, for turning a tracker or mount. A plus means the target's figure is higher. For RA, plus is against the way a tracker turns to follow the stars.
 - **Distance** is measured straight across the sky. Degrees of RA get smaller towards the poles, so it can be less than the RA figure.
 - **Move** is for aiming by hand. It says which way to move the view, as you look at the picture, however the camera is turned. The edge is 50% from the centre, so anything over that is outside the picture.
