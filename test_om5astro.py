@@ -22,6 +22,7 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from pathlib import Path
@@ -40,7 +41,8 @@ sys.argv = ["om5astro.py"] + sys.argv[3:]
 om5astro.main()"""
 QUICK = ["--gap", "0", "--delay", "0", "--no-ping"]
 BIG = (1000, 750)                              # large enough for Siril to line up the stars
-SOLVER = threading.Lock()                      # solve-field always works in /tmp/om5astro, so one at a time
+SOLVER = threading.Lock()                      # solve-field always works in /tmp/om5astro, so tests that solve
+                                               # pictures with the same names take turns
 
 
 class Case(unittest.TestCase):
@@ -352,6 +354,88 @@ class Pieces(Case):
         for text in ("", "83.8", "05h 35m -05\u00b0", "25h 0m 0s 5\u00b0 0' 0\"", "5h 61m 0s 5\u00b0 0' 0\"", "83.8 -95", "q"):
             self.assertIsNone(om5astro.read_place(text), text)
 
+    def turned(self, angle, centre=(simcam.RA, simcam.DEC)):
+        """A matched picture, taken with the camera turned by this many degrees."""
+        def pixel(place):
+            x, y = simcam.place(place[0] - centre[0] + simcam.RA, place[1] - centre[1] + simcam.DEC, BIG)
+            x, y, c, s = x - w / 2, y - h / 2, math.cos(math.radians(angle)), math.sin(math.radians(angle))
+            return (w - 1) / 2 + x * c - y * s, (h - 1) / 2 + x * s + y * c
+        w, h = BIG
+        solved = unittest.mock.Mock(width=w, height=h, near=(*centre, simcam.WIDTH), pixel=pixel)
+        solved.shows = lambda place: 0 <= pixel(place)[0] < w and 0 <= pixel(place)[1] < h
+        return solved
+
+    def test_distance_to_a_target(self):
+        def move(angle, target):
+            return om5astro.how_far(self.turned(angle), target)[-1]
+
+        # 0.5 degrees up and 0.6 left with north up, in a picture that is 3.3 x 2.475 degrees.
+        target = simcam.RA + 0.6 / math.cos(math.radians(simcam.DEC + 0.25)), simcam.DEC + 0.5
+        for angle, seen in (0, "up 20%, left 18%"), (90, "up 24%, right 15%"), (180, "down 20%, right 18%"), (270, "down 24%, left 15%"):
+            self.assertEqual(move(angle, target), "Move:     {} of the picture's height and {} of its width".format(*seen.split(", ")))
+        self.assertIn("at the centre", move(0, (simcam.RA, simcam.DEC)))
+        self.assertRegex(move(0, (simcam.RA, simcam.DEC - 2)), r"down 81% .* 0% .*\(it's outside the picture\)")
+        self.assertRegex(move(90, (simcam.RA + 3, simcam.DEC)), r"up 12[01]% .* [0-3]% .*\(it's outside the picture\)")
+        self.assertIn("go by the RA and Dec", move(0, (10.68, 41.27)))
+
+        # Degrees of RA are smaller here, so the distance isn't what the two of them would suggest.
+        cygnus = om5astro.how_far(self.turned(0, (313.7823, 47.1358)), (314.825, 44.5167))[:3]
+        self.assertEqual(cygnus, ["RA:       +1.04\u00b0", "Dec:      -2.62\u00b0", "Distance: 2.72\u00b0 in all"])
+        across = om5astro.how_far(self.turned(0, (359.5, 0)), (0.5, 0))
+        self.assertEqual(across[:3], ["RA:       +1.00\u00b0", "Dec:      +0.00\u00b0", "Distance: 1.00\u00b0 in all"])
+        self.assertAlmostEqual(om5astro.between((0, 89), (180, 89)), 2)
+        for a, b in zip(om5astro.part_way((359.5, 0), (0.5, 0), 0.75), (0.25, 0)):
+            self.assertAlmostEqual(a, b)
+
+    def test_turns_of_the_dials(self):
+        measure, moved = om5astro.measure_dials, lambda *v: [round(x, 6) for x in v]
+        self.assertEqual(moved(*measure((313.8, 47.1), (318.3, 47.1), (318.3, 42.6))), [4.5, -4.5])
+        self.assertEqual(moved(*measure((358, 10), (2.5, 10.1), (2.4, 14.6))), [4.5, 4.5])
+        for places, why in ((((80, 10), (80, 14.5), (84.5, 14.5)), "pan dial should change the RA"),       # the wrong dials
+                            (((80, 10), (84.5, 10), (84.5, 10)), "tilt dial should change the Dec"),       # not turned
+                            (((80, 10), (84.5, 10), (85, 14.5)), "tilt dial should only change the Dec"),  # not tracking
+                            (((80, 10), (84.5, 10.5), (84.5, 15)), "pan dial should only change the RA")): # at an angle
+            with self.assertRaisesRegex(om5astro.CameraError, why):
+                measure(*places)
+
+        cygnus, nebula = (313.7823, 47.1358), (314.825, 44.5167)
+        for saved, said in (("pan = +4.500\ntilt = +4.500", ["Dials:    pan 0.23 turns clockwise, tilt 0.58 turns anticlockwise"]),
+                            ("pan = -4.500\ntilt = -4.500", ["Dials:    pan 0.23 turns anticlockwise, tilt 0.58 turns clockwise"]),
+                            ("", []), ("pan = 4.5", []), ("pan = 0.0\ntilt = 4.5", []), ("pan = x\ntilt = y", [])):
+            with unittest.mock.patch.object(om5astro, "recall", return_value=saved):
+                self.assertEqual(om5astro.dial_turns(cygnus, nebula), said, saved)
+        with unittest.mock.patch.object(om5astro, "recall", return_value="pan = +4.500\ntilt = +4.500"):
+            self.assertEqual(om5astro.dial_turns((359, 0), (1, 0)), ["Dials:    pan 0.44 turns clockwise, tilt 0.00 turns"])
+            self.assertEqual(om5astro.dial_turns(cygnus, cygnus), [])
+            self.assertIn("by hand", om5astro.dial_turns((0, 0), (20, 0))[0])
+
+    def test_names_of_objects(self):
+        new = "name,ra,dec,diameter,mag,alias\nM42,83.81817,-5.390222,66,4,Orion nebula/NGC1976/Sh2-281\nSh2-50,276.37668,-14.711743,"
+        old = "Code;RA;N/S;DEC;Diameter;mag;Name;Alias;\nM42;5.587878;-;5.390222;66;4;Orion nebula;NGC1976/Sh2-281;\n" \
+              "Sh2-50;18.425112;-;14.711743;;;;;"
+        for lists in (new, old, "cat: messier.csv: No such file or directory\n" + old):
+            with unittest.mock.patch.object(om5astro, "output", return_value=lists):
+                for text in ("M42", "m 42", "Messier 42", "NGC 1976", "orion nebula", "sh2-281"):
+                    name, (ra, dec) = om5astro.find_target(text)
+                    self.assertEqual(name, "M42, Orion nebula")
+                    self.assertAlmostEqual(ra, 83.81817, delta=0.0001)
+                    self.assertAlmostEqual(dec, -5.390222)
+                self.assertAlmostEqual(om5astro.find_target("Sh2-50")[1][0], 276.37668, delta=0.0001)
+                for text in ("M43", "M4", "hello"):
+                    self.assertIsNone(om5astro.find_target(text), text)
+                self.assertEqual(om5astro.find_target("83.5 -5.25"), ("", (83.5, -5.25)))
+
+    def test_newest_picture(self):
+        """A light taken since the preview shows where the camera points now."""
+        (self.tmp / "lights").mkdir()
+        self.assertEqual(om5astro.newest_pictures(self.tmp), [])
+        for age, name in enumerate(("lights/P1010002.ORF", "live.jpg", "lights/P1010001.ORF")):
+            (self.tmp / name).write_text("")
+            os.utime(self.tmp / name, (10 ** 9 - age, 10 ** 9 - age))
+        self.assertEqual([p.name for p in om5astro.newest_pictures(self.tmp)], ["P1010002.ORF"])
+        os.utime(self.tmp / "live.jpg")
+        self.assertEqual([p.name for p in om5astro.newest_pictures(self.tmp)], ["live.jpg"])
+
     def test_next_file_name(self):
         courier = om5astro.Courier(None, None, 1)
         courier.last = "/DCIM/100OMSYS/P1010041.ORF"
@@ -406,7 +490,7 @@ class Siril(Case):
             (folder / kind).mkdir(parents=True)
             for _ in range(counts.get(kind, 0)):
                 n += 1
-                (folder / kind / f"P102{n:04d}.ORF").write_bytes(simcam.picture(kind, n, BIG))
+                (folder / kind / f"TEST{n:04d}.ORF").write_bytes(simcam.picture(kind, n, BIG))
         return folder
 
     def test_stack(self):
@@ -494,9 +578,16 @@ class Siril(Case):
         self.assertIn("nobody there to answer", said)
 
     @unittest.skipUnless(om5astro.has_solver(), "solve-field isn't installed")
-    def test_where(self):
+    def test_where_and_distance(self):
         before = self.own_settings()
-        self.fill(lights=1)
+        self.fill()
+        self.assertIn("no pictures in it yet", self.astro("distance", "05:35:17.3", "-05:23:28", code=1))
+        (self.photos / "2026-01-02_2200_test" / "lights" / "TEST0001.ORF").write_bytes(simcam.picture("lights", 1, BIG))
+        with SOLVER:
+            said = self.astro("distance", typed="hello\n84.5 -4.6\n")
+        self.assertIn("That isn't an RA and a Dec, or an object", said)
+        self.assertRegex(said, r"RA: +\+0\.6[789]\u00b0\nDec: +\+0\.(78|79|80)\u00b0\n")
+        self.assertRegex(said, r"Move: +up 3[123]% of the picture's height and left 2[01]% of its width\n")
         with SOLVER:
             said = self.astro("where")
         at = re.search(r"RA (\d+)h (\d+)m (\d+)s, Dec ([+-]?\d+)\D+(\d+)' (\d+)", said)
@@ -505,6 +596,23 @@ class Siril(Case):
         dec = abs(int(at[4])) + int(at[5]) / 60 + int(at[6]) / 3600
         self.assertAlmostEqual(ra, simcam.RA, delta=0.03)
         self.assertAlmostEqual(-dec, simcam.DEC, delta=0.03)
+        self.assertEqual(self.siril_settings(), before, "Siril's own settings were changed")
+
+    def test_dials(self):
+        """A geared head whose dials move the view by -0.6 degrees of RA and +0.5 of Dec. It's cloudy at first."""
+        before = self.own_settings()
+        aim = [(simcam.RA, simcam.DEC), (simcam.RA - 0.6, simcam.DEC), (simcam.RA - 0.6, simcam.DEC + 0.5)]
+        self.camera(size=BIG, aims=[(200, 60), *aim])          # there are no stars at the first
+        said = self.astro("dials", "--seconds", 1, *QUICK, typed="\n" * 4)
+        self.assertIn("Couldn't match the stars", said)
+        found = re.search(r"pan +([+-][\d.]+)\u00b0 in RA\n +tilt +([+-][\d.]+)\u00b0 in Dec\n", said)
+        self.assertTrue(found, said)
+        self.assertAlmostEqual(float(found[1]), -0.6, delta=0.02)
+        self.assertAlmostEqual(float(found[2]), 0.5, delta=0.02)
+        self.assertEqual(self.cam.kinds(), ["lights"] * 4)
+        self.check_files(self.session())
+        said = self.astro("distance", simcam.RA, simcam.DEC)
+        self.assertRegex(said, r"\nDials: +pan (0\.9[789]|1\.0[0123]) turns anticlockwise, tilt (0\.9[789]|1\.0[0123]) turns anticlockwise\n")
         self.assertEqual(self.siril_settings(), before, "Siril's own settings were changed")
 
     def test_preview_while_shooting(self):
@@ -553,7 +661,7 @@ def main():
         sys.exit("No test has that in its name")
     # Most of the time goes on waiting for the camera, so several can share a small computer.
     # The slowest go first, so that none is left running alone at the end.
-    slow = ("test_run", "test_preview", "test_resume", "test_autofocus_noticed", "test_autofocus_left", "test_comet", "test_stack")
+    slow = ("test_run", "test_preview", "test_resume", "test_autofocus_noticed", "test_autofocus_left", "test_comet", "test_stack", "test_dials")
     tests.sort(key=lambda t: next((i for i, s in enumerate(slow) if s in t.id()), len(slow)))
     began, problems, skipped = time.monotonic(), 0, 0
 

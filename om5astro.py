@@ -25,6 +25,8 @@ om5astro.py - shoot, download and stack star frames from an OM SYSTEM OM-5 over 
   python3 om5astro.py stack --session orion
   python3 om5astro.py stack --comet                     (lined up on a comet, not the stars)
   python3 om5astro.py where                             (RA and Dec of the latest session)
+  python3 om5astro.py distance M31                      (how far that is from a target)
+  python3 om5astro.py dials --preset tracked300         (measure a geared head, once)
 
 "run" takes the lights, darks, bias and flats that the preset asks for, waiting for you
 to say you're ready before each, and downloads them all at the end.
@@ -83,6 +85,7 @@ RAW = ".ORF"
 # Small files of the script's own. They go in the photo folder, as the script may be in a Git one.
 MEMORY = "om5astro-shutter.txt"                # the shutter method that worked
 SPEED = "om5astro-speed.txt"                   # the last download speed
+DIALS = "om5astro-dials.txt"                   # what a turn of each dial on a geared head does
 
 
 def recall(name):
@@ -694,10 +697,10 @@ def choose_session(args):
         return Path(args.out)
     if args.session:
         return named_session(args.session)
-    if args.cmd == "run" and not args.resume or \
+    if args.cmd == "run" and not args.resume or args.cmd == "dials" or \
             args.cmd == "shoot" and args.kind == "lights" and not args.add:
         return new_session(args.name)
-    folder = latest_session({"shoot": "add to", "run": "carry on with", "fetch": "download into", "where": "look at"}.get(args.cmd, "stack"))
+    folder = latest_session({"shoot": "add to", "run": "carry on with", "fetch": "download into", "where": "look at", "distance": "look at"}.get(args.cmd, "stack"))
     if args.cmd in ("shoot", "run"):
         started = time.mktime(time.strptime(folder.name[:15], "%Y-%m-%d_%H%M"))
         if time.time() - started > 18 * 3600:
@@ -1352,24 +1355,223 @@ def sketch(folder, light, picture):
     return int(stars[1]) if stars else 0
 
 
-def cmd_where(cam, args):
-    """Say where a session's pictures point, from its stack, its preview or its first light."""
-    need_solver()
-    folder = args.folder.resolve()
-    print(f"Session: {folder.name}")
-    pictures = [p for p in (folder / "preview.jpg", folder / "live.jpg") if p.exists()]
+class Solved:
+    """A picture whose stars have been matched, so it knows which pixel a place in the sky is at."""
+    def __init__(self, folder, picture, near=None):
+        self.picture, self.scale, stars = picture, 1, None
+        if picture.suffix.upper() == RAW:
+            self.scale, jpeg = 2, folder / f"solve-{picture.stem}.jpg"        # a sketch is half-size
+            stars = sketch(folder, picture, f"../{jpeg.stem}")
+        else:
+            jpeg = picture
+        # On a cloudy light the solver would spend two minutes trying to match the noise.
+        log = output(solver_steps(jpeg, near)) if jpeg.exists() and (stars is None or stars >= 6) else ""
+        if jpeg != picture:
+            jpeg.unlink(missing_ok=True)
+        self.centre = field_centre(log)
+        self.wcs = f"/tmp/om5astro/{jpeg.stem}.wcs"
+        about = output([*ubuntu("wcsinfo"), self.wcs]) if self.centre else ""
+        found = dict(re.findall(r"^(\w+) (-?[\d.]+)$", about, re.M))
+        width, height, scale, ra, dec = (float(found.get(k, 0)) for k in
+                                         ("imagew", "imageh", "pixscale", "ra_center", "dec_center"))
+        self.width, self.height = self.scale * width, self.scale * height
+        self.near = ra, dec, width * scale / 3600
+
+    def pixel(self, place):
+        """(x, y) in the full-size picture, from its top left corner. Beyond its edges too, but None if far away."""
+        at = re.search(r"pixel \((-?[\d.]+), (-?[\d.]+)\)",
+                       output([*ubuntu("wcs-rd2xy"), "-w", self.wcs, "-r", str(place[0]), "-d", str(place[1])]))
+        return tuple(self.scale * (float(v) - 1) + (self.scale - 1) / 2 for v in at.groups()) if at else None
+
+    def shows(self, place):
+        at = self.pixel(place)
+        return bool(at) and 0 <= at[0] < self.width and 0 <= at[1] < self.height
+
+
+def newest_pictures(folder):
+    """The finished stack and the preview, or the newest light if that has arrived since."""
     lights = sorted(p for p in folder.glob("lights/*") if p.suffix.upper() == RAW)
-    if not pictures and lights:
-        sketch(folder, lights[0], "../live")
-        pictures = [p for p in [folder / "live.jpg"] if p.exists()]
+    since = lights[-1].stat().st_mtime if lights else 0
+    stacks = [p for p in (folder / "preview.jpg", folder / "live.jpg") if p.exists() and p.stat().st_mtime >= since]
+    return stacks or lights[-1:]
+
+
+def solve_newest(folder):
+    """Match the stars in a session's newest picture, and keep where that is in where.txt."""
+    print(f"Session: {folder.name}", flush=True)
+    pictures = newest_pictures(folder)
     if not pictures:
-        raise CameraError("there are no lights in it that Siril can open")
-    for picture in pictures:
-        found = read_solution(folder, output(solver_steps(picture)))
-        if found:
-            print(f"The centre of {picture.name} is\n  {found}")
-            return
-    raise CameraError("couldn't match the stars. It needs a dozen or so sharp ones, without trails or cloud")
+        raise CameraError("there are no pictures in it yet")
+    solved = next((s for s in (Solved(folder, p) for p in pictures) if s.width), None)
+    if not solved:
+        raise CameraError(f"couldn't match the stars in {pictures[0].name}. It needs a dozen or so sharp ones, "
+                          "without trails or cloud")
+    (folder / "where.txt").write_text(solved.centre + "\n", encoding="utf-8")
+    return solved
+
+
+def cmd_where(cam, args):
+    """Say where a session's pictures point."""
+    need_solver()
+    solved = solve_newest(args.folder.resolve())
+    print(f"The centre of {solved.picture.name} is\n  {solved.centre}")
+
+
+def find_object(name):
+    """(its name, (RA, Dec)) from the lists of Messier, NGC, IC and Sharpless objects that come with Siril, or None."""
+    def plain(text):
+        return re.sub(r"[^a-z0-9]", "", text.lower())
+
+    wanted = re.sub(r"^messier(?=\d)", "m", plain(name))
+    for line in output([*ubuntu("cat"), *(f"/usr/share/siril/catalogue/{kind}.{ending}"
+                                          for kind in ("messier", "ngc", "ic", "sh2") for ending in ("csv", "txt"))]).splitlines():
+        try:
+            if ";" in line:                    # Siril 1.2: M1;5.5755480;+;22.014467;6;8.4;Crab nebula;NGC1952/Sh2-244;
+                code, ra, sign, dec, _, _, called, others = line.split(";")[:8]
+                place, names = (float(ra) * 15, float(sign + dec)), [called, *others.split("/")]
+            else:                              # Siril 1.4: M1,83.63322,22.014467,6,8.4,Crab nebula/NGC1952/Sh2-244
+                code, ra, dec, *rest = line.split(",")
+                place, names = (float(ra), float(dec)), rest[-1].split("/") if rest else []
+        except ValueError:                     # a heading, or a file that this version doesn't have
+            continue
+        if wanted and wanted in map(plain, [code, *names]):
+            return ", ".join([code, *(n for n in names[:1] if re.search("[a-z]{3}", n))]), place
+    return None
+
+
+def find_target(text):
+    """(name, (RA, Dec)) from an object's name or a position, or None."""
+    if re.match(r"\s*(?!ra\b)[a-z]", text, re.I):
+        return find_object(text)               # first, or Sh2-50 could pass for a position
+    place = read_place(text)
+    return ("", place) if place else None
+
+
+def between(a, b):
+    """Degrees across the sky from one (RA, Dec) to another."""
+    return math.degrees(2 * math.asin(min(1, math.dist(sky(a), sky(b)) / 2)))
+
+
+def sky(place):
+    ra, dec = map(math.radians, place)
+    return math.cos(dec) * math.cos(ra), math.cos(dec) * math.sin(ra), math.sin(dec)
+
+
+def ra_change(a, b):
+    """Degrees of RA from one (RA, Dec) to another, the short way round."""
+    return (b[0] - a[0] + 180) % 360 - 180
+
+
+def part_way(a, b, degrees):
+    """The (RA, Dec) this far from a, in the direction of b."""
+    whole, part = math.radians(between(a, b)), math.radians(degrees)
+    x, y, z = ((math.sin(whole - part) * i + math.sin(part) * j) / math.sin(whole) for i, j in zip(sky(a), sky(b)))
+    return math.degrees(math.atan2(y, x)) % 360, math.degrees(math.asin(max(-1, min(1, z))))
+
+
+def how_far(solved, target):
+    """Lines saying how far a target is from the centre of a picture, and how to move the camera to it."""
+    centre, (width, height) = solved.near[:2], (solved.width, solved.height)
+    far = between(centre, target)
+    lines = [f"RA:       {ra_change(centre, target):+.2f}\u00b0", f"Dec:      {target[1] - centre[1]:+.2f}\u00b0", f"Distance: {far:.2f}\u00b0 in all"]
+    if far < 0.01:
+        return lines + ["Move:     no need, it's at the centre"]
+    if far > 3 * solved.near[2]:
+        return lines + ["Move:     it's a long way outside the picture, so go by the RA and Dec"]
+    inside = solved.shows(target)
+    # A match is only good in and around the picture, so further out the direction comes from a point nearby.
+    x, y = solved.pixel(target if inside else part_way(centre, target, solved.near[2] / 10))
+    x, y = x - (width - 1) / 2, y - (height - 1) / 2
+    if not inside:
+        x, y = (v / math.hypot(x, y) * far / solved.near[2] * width for v in (x, y))
+    return lines + [f"Move:     {'down' if y > 0 else 'up'} {abs(y) / height:.0%} of the picture's height and "
+                    f"{'right' if x > 0 else 'left'} {abs(x) / width:.0%} of its width"
+                    + ("" if inside else " (it's outside the picture)")]
+
+
+def cmd_distance(cam, args):
+    """Say how far a target is from where a session's pictures point."""
+    need_solver()
+    text = " ".join(args.target)
+    while True:
+        target = find_target(text or ask("Target, such as M31, NGC7000 or 05h 35m 17.3s -05\u00b0 23' 28\": "))
+        if target:
+            break
+        problem = "that isn't an RA and a Dec, or an object in Siril's lists (Messier, NGC, IC and Sh2)"
+        if text:
+            raise CameraError(problem)
+        print(f"  {problem[0].upper()}{problem[1:]}")
+    name, place = target
+    solved = solve_newest(args.folder.resolve())
+    print(f"Target:   {show_place(*place)}{f'  ({name})' if name else ''}\n"
+          f"Centre:   {show_place(*solved.near[:2])}  ({solved.picture.name})")
+    print("\n".join(how_far(solved, place) + dial_turns(solved.near[:2], place)))
+
+
+# ---- a geared head on the tracker --------------------------------------------
+
+def dial_turns(centre, target):
+    """[a line saying how far to turn each dial], or [] if 'dials' hasn't measured them."""
+    size = {name: float(v) for name, v in re.findall(r"^(pan|tilt) = ([+-]?\d+\.\d+)$", recall(DIALS), re.M)}
+    if not size.get("pan") or not size.get("tilt"):
+        return []
+    turns = {"pan": ra_change(centre, target) / size["pan"], "tilt": (target[1] - centre[1]) / size["tilt"]}
+    if max(map(abs, turns.values())) < 0.005:
+        return []
+    return ["Dials:    " + ", ".join(
+        f"{name} {abs(t):.2f} turns" + ("" if abs(t) < 0.005 else " clockwise" if t > 0 else " anticlockwise")
+        for name, t in turns.items())
+        + (" (move it most of the way by hand)" if max(map(abs, turns.values())) > 3 else "")]
+
+
+def measure_dials(start, panned, tilted):
+    """What one turn of each dial does, from where the pictures before and after point: degrees of RA, and of Dec."""
+    pan, tilt = ra_change(start, panned), tilted[1] - panned[1]
+    sideways = ra_change(panned, tilted) * math.cos(math.radians(tilted[1]))
+    for name, moves, moved, other, strayed in (("pan", "RA", pan, "Dec", panned[1] - start[1]),
+                                               ("tilt", "Dec", tilt, "RA", sideways)):
+        if abs(moved) < 0.2:
+            raise CameraError(f"the {name} dial should change the {moves}, but it changed by only {abs(moved):.2f}\u00b0. "
+                              "Was it the right dial?")
+        if abs(strayed) > max(0.05, 0.05 * abs(moved)):
+            raise CameraError(f"the {name} dial should only change the {moves}, but the view moved {abs(strayed):.2f}\u00b0 in "
+                              f"{other} too.\nCheck that the tracker is aligned and running, that the head is screwed "
+                              "straight onto it\nwith nothing angled in between, and that you aren't pointing close to "
+                              "the pole. Then start again")
+    return pan, tilt
+
+
+def cmd_dials(cam, args):
+    """Measure what the dials of a geared head do, from pictures taken before and after turning each one."""
+    need_solver()
+    print("This finds out how far each dial of a geared head moves the view, and which way. It takes three pictures.\n"
+          "The head must be screwed straight onto the tracker, and the tracker must be aligned and running.\n"
+          "Point at some stars, and mark both dials so that you can tell when they have gone round once.")
+    ask("Press Enter when ready ")
+    places, near, lights = [], None, args.folder / "lights"
+    for dial in ("", "pan", "tilt"):
+        if dial:
+            ask(f"\nTurn the {dial} dial one full turn clockwise, as you look at the dial, and leave the other alone.\n"
+                "Press Enter when done ")
+        while True:
+            new = take(cam, args, ready=bool(places))
+            if not new:
+                raise CameraError("no picture was taken")
+            bring(cam, new, lights)
+            solved = Solved(args.folder.resolve(), lights / max(new).rsplit("/", 1)[1], near)
+            if solved.width:
+                break
+            near = None                        # in case it moved further than expected
+            ask("Couldn't match the stars in that picture. It needs a dozen or so sharp ones, without trails or cloud.\n"
+                "Press Enter to take it again without turning anything, or Ctrl+C to stop ")
+        near = solved.near
+        places.append(near[:2])
+        print(f"The centre is {show_place(*places[-1])}")
+    pan, tilt = measure_dials(*places)
+    if not keep(DIALS, f"pan = {pan:+.3f}\ntilt = {tilt:+.3f}\n"):
+        raise CameraError(f"couldn't save the result in {DEFAULT_OUT}")
+    print(f"\nOne turn clockwise:\n  pan   {pan:+.2f}\u00b0 in RA\n  tilt  {tilt:+.2f}\u00b0 in Dec\n"
+          "From now on, 'distance' says how far to turn each dial.")
 
 
 class Preview:
@@ -1653,35 +1855,6 @@ def show_place(ra, dec):
             f"{'-' if dec < 0 else '+'}{seconds // 3600:02d}\u00b0 {seconds // 60 % 60:02d}' {seconds % 60:02d}\"")
 
 
-class Solved:
-    """A light whose stars have been matched, so it knows which pixel a place in the sky is at."""
-    def __init__(self, folder, light, near=None):
-        self.light = light
-        picture = folder / f"solve-{light.stem}.jpg"
-        stars = sketch(folder, light, f"../{picture.stem}")
-        # On a cloudy light the solver would spend two minutes trying to match the noise.
-        log = output(solver_steps(picture, near)) if stars >= 6 and picture.exists() else ""
-        picture.unlink(missing_ok=True)
-        self.centre = field_centre(log)
-        self.wcs = f"/tmp/om5astro/{picture.stem}.wcs"
-        about = output([*ubuntu("wcsinfo"), self.wcs]) if self.centre else ""
-        found = dict(re.findall(r"^(\w+) (-?[\d.]+)$", about, re.M))
-        width, height, scale, ra, dec = (float(found.get(k, 0)) for k in
-                                         ("imagew", "imageh", "pixscale", "ra_center", "dec_center"))
-        self.width, self.height = 2 * width, 2 * height
-        self.near = ra, dec, width * scale / 3600
-
-    def pixel(self, place):
-        """(x, y) in the full-size light, from its top left corner. Beyond its edges too, but None if far away."""
-        at = re.search(r"pixel \((-?[\d.]+), (-?[\d.]+)\)",
-                       output([*ubuntu("wcs-rd2xy"), "-w", self.wcs, "-r", str(place[0]), "-d", str(place[1])]))
-        return tuple(2 * (float(v) - 1) + 0.5 for v in at.groups()) if at else None       # the sketch was half-size
-
-    def shows(self, place):
-        at = self.pixel(place)
-        return bool(at) and 0 <= at[0] < self.width and 0 <= at[1] < self.height
-
-
 class Comet:
     """Where the comet was at the first and last lights, for lining the lights up on it."""
     def __init__(self, folder, lights):
@@ -1730,7 +1903,7 @@ class Comet:
             self.places.append(place)
         kept.write_text("".join(f"{self.lights[n].name} {ra:.6f} {dec:.6f}\n"
                                 for n, (ra, dec) in zip((self.first, self.last), self.places)))
-        self.paths = [(s.light, [s.pixel(p) for p in self.places]) for s in self.solved]
+        self.paths = [(s.picture, [s.pixel(p) for p in self.places]) for s in self.solved]
         if not all(all(ends) for _, ends in self.paths):
             raise CameraError("those two places are too far apart for one comet in one night")
         moved = math.dist(*self.paths[0][1])
@@ -1873,15 +2046,19 @@ def main():
     s.add_argument("--frames", type=int, help="how many (15 if not given, for darks, flats and bias)")
     s.add_argument("--every", type=int, default=1, metavar="N",
                    help="download only every Nth frame, to check on things as you go")
-    for p in (r, s):
+    t = sub.add_parser("dials", help="measure how far the dials of a geared head move the view, for 'distance'")
+    t.set_defaults(kind="lights", frames=1, every=1, preview_every=0, name="dials", session=None, out=None,
+                   live=False, wait=None, no_download=False, preview=False)
+    for p in (r, s, t):
         p.add_argument("--gap", type=float, default=2, help="pause after each frame (default 2)")
         p.add_argument("--delay", type=int, default=5, help="wait before the first frame (default 5)")
+        p.add_argument("--no-ping", action="store_true", help="don't keep calling the camera (for testing)")
+    for p in (r, s):
         p.add_argument("--live", action="store_true",
                        help="download during the exposures, if they're long enough for a raw to arrive")
         p.add_argument("--wait", nargs="?", const="overlap", choices=("overlap", "separate"),
                        help="hold each frame until the one before has arrived. 'separate' never "
                             "downloads during an exposure: gentler, but about half the frames")
-        p.add_argument("--no-ping", action="store_true", help="don't keep calling the camera (for testing)")
         p.add_argument("--no-download", action="store_true", help="leave the files on the card")
         p.add_argument("--stack", action="store_true", help="stack when the download ends")
         p.add_argument("--preview", action="store_true",
@@ -1889,7 +2066,7 @@ def main():
                             "goes: every light if your link is quick enough, otherwise 1 in 10")
         p.add_argument("--name", help="a label for the new session, such as orion")
     u = sub.add_parser("setup", help="set the camera up without shooting")
-    for p in (r, s, u):
+    for p in (r, s, t, u):
         p.add_argument("--preset", help="a name from presets.txt")
         p.add_argument("--seconds", type=float, help="shutter time, 1 to 60")
         p.add_argument("--iso", type=int)
@@ -1901,6 +2078,10 @@ def main():
                    help="line the lights up on a comet instead of the stars. Asks for its RA and Dec at "
                         "the first and last lights, and makes comet.fit and comet.jpg")
     w = sub.add_parser("where", help="RA and Dec of the centre of a session's pictures")
+    d = sub.add_parser("distance", help="how far a target is from the centre of a session's pictures")
+    d.add_argument("target", nargs="*", help="a name such as M31 or NGC7000, or an RA and Dec such as "
+                                             "05:35:17.3 -05:23:28. Asks for one if left out")
+    d._negative_number_matcher = re.compile(r"-\d")        # so that -05:23:28 isn't taken for an option
     for p in (s, f):
         g = p.add_mutually_exclusive_group()
         g.add_argument("--darks", dest="kind", action="store_const", const="darks", default="lights",
@@ -1910,7 +2091,7 @@ def main():
         g.add_argument("--bias", dest="kind", action="store_const", const="bias", default="lights",
                        help="bias frames: lens cap on, shortest shutter. Reused between sessions")
     s.add_argument("--add", action="store_true", help="add to the latest session, not a new one")
-    for p in (r, s, f, k, w):
+    for p in (r, s, f, k, w, d):
         p.add_argument("--session", metavar="NAME", help="use this session; part of its name will do")
         p.add_argument("--out", help="use exactly this folder, outside the dated sessions")
     sub.add_parser("sessions", help="list what has been shot")
@@ -1931,7 +2112,7 @@ def main():
                 check_moved()
         if hasattr(args, "session"):
             args.folder = choose_session(args)
-        presets = load_presets() if args.cmd in ("run", "shoot", "setup") else {}
+        presets = load_presets() if args.cmd in ("run", "shoot", "dials", "setup") else {}
     except CameraError as e:
         sys.exit(f"Stopped: {e}")
     if args.cmd == "run" and args.resume:
@@ -1944,7 +2125,7 @@ def main():
         for key in ("seconds", "iso", "aperture", "preset"):
             setattr(args, key, plans[-1][key])
         args.plan = plans[-1]
-    if args.cmd in ("run", "shoot", "setup"):
+    if args.cmd in ("run", "shoot", "dials", "setup"):
         seconds = iso = aperture = None
         preset = {}
         if args.preset and not getattr(args, "resume", False):

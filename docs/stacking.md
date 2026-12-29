@@ -59,3 +59,5 @@ astro where
 ```
 
 This gives the RA and Dec (J2000) of the centre of the latest session's pictures. It works offline, with any lens, and needs a dozen or so sharp stars.
+
+To see how far that is from a target, use [`astro distance`](shooting.md#aiming-at-a-target).

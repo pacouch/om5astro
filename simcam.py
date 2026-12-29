@@ -57,10 +57,10 @@ STARS = [tuple(map(float, s.split(","))) for s in """
 
 # ---- pictures --------------------------------------------------------------
 
-def place(ra, dec, size):
+def place(ra, dec, size, aim=(RA, DEC)):
     """(x, y) in a picture this size, with north up and east to the left."""
     scale = size[0] / math.radians(WIDTH)
-    r0, d0 = math.radians(RA), math.radians(DEC)
+    r0, d0 = map(math.radians, aim)
     r, d = math.radians(ra) - r0, math.radians(dec)
     c = math.sin(d0) * math.sin(d) + math.cos(d0) * math.cos(d) * math.cos(r)
     x = math.cos(d) * math.sin(r) / c
@@ -69,9 +69,9 @@ def place(ra, dec, size):
 
 
 @lru_cache(None)
-def star_places(size):
+def star_places(size, aim=(RA, DEC)):
     """[(x, y, brightness)] in a picture this size."""
-    return [(*place(ra, dec, size), min(3000, 2000 * 10 ** (-0.4 * (mag - 7)))) for ra, dec, mag in STARS]
+    return [(*place(ra, dec, size, aim), min(3000, 2000 * 10 ** (-0.4 * (mag - 7)))) for ra, dec, mag in STARS]
 
 
 def comet_at(when):
@@ -117,14 +117,14 @@ def background(kind, size):
     return out
 
 
-def picture(kind, n, size, when=None, comet=False, cloud=False):
+def picture(kind, n, size, when=None, comet=False, cloud=False, aim=(RA, DEC)):
     """Frame number n, as the bytes of a raw file."""
     when = when or datetime.now()
     w, h = size
     out = background(kind, size)[:]
     if kind == "lights" and not cloud:
         through = glass(size)
-        for x, y, bright in star_places(size) + ([(*place(*comet_at(when), size), 900)] if comet else []):
+        for x, y, bright in star_places(size, aim) + ([(*place(*comet_at(when), size, aim), 900)] if comet else []):
             x, y = x + SLIP[0] * (n // 5), y + SLIP[1] * (n // 5)
             for py in range(max(0, int(y) - 6), min(h, int(y) + 8)):
                 for px in range(max(0, int(x) - 6), min(w, int(x) + 8)):
@@ -186,7 +186,7 @@ class SimCamera(ThreadingHTTPServer):
 
     def __init__(self, port=0, lights=10 ** 6, size=(64, 48), rate=20.0,
                  refuse_mode_a=False, vanish_at=0, vanish_for=6, break_download=False,
-                 autofocus=False, midnight_at=0):
+                 autofocus=False, midnight_at=0, aims=((RA, DEC),)):
         super().__init__(("127.0.0.1", port), Handler)
         self.lights, self.size, self.rate = lights, size, rate
         self.refuse_mode_a = refuse_mode_a     # as it might with the dial on M
@@ -194,6 +194,7 @@ class SimCamera(ThreadingHTTPServer):
         self.break_download = break_download   # drop the link halfway through the first download
         self.autofocus = autofocus             # won't shoot with the lens cap on
         self.midnight_at = midnight_at         # its clock is a day behind until this frame
+        self.aims = aims                       # where each picture points. The last is for all the rest
         self.asked = []                        # every request: path and query
         self.shots = []                        # (file name, kind, {setting: value})
         self.sent = []                         # (file name, was the shutter open)
@@ -249,7 +250,7 @@ class SimCamera(ThreadingHTTPServer):
         n = len(self.shots) + 1
         t = time.localtime(time.time() - 86400 * (n < self.midnight_at))
         name = f"P{'123456789ABC'[t.tm_mon - 1]}{t.tm_mday:02d}{n:04d}.ORF"
-        self.card[f"/DCIM/100OMSYS/{name}"] = (picture(kind, n, self.size),
+        self.card[f"/DCIM/100OMSYS/{name}"] = (picture(kind, n, self.size, aim=self.aims[min(n, len(self.aims)) - 1]),
                                                (t.tm_year - 1980) << 9 | t.tm_mon << 5 | t.tm_mday,
                                                t.tm_hour << 11 | t.tm_min << 5 | t.tm_sec // 2)
         self.shots.append((name, kind, now))
