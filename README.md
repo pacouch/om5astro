@@ -6,6 +6,8 @@ One command takes a whole astrophotography session: lights, darks, bias and flat
 
 It never deletes anything from the camera's card.
 
+This page has the basics. The [full documentation](docs/index.md) covers the rest.
+
 ## What you need
 
 - An OM SYSTEM OM-5
@@ -39,6 +41,8 @@ The script sets the mode, shutter, ISO and aperture. Set these yourself, as it c
 - Stabiliser off
 - Noise reduction off, or each frame can take twice as long
 - Sleep off, as power saving can slow the downloads
+
+It's also best to keep the camera's clock on UTC all year, with summer time off.
 
 Then turn on the camera's Wi-Fi, join it from the laptop or phone, and turn off any VPN.
 

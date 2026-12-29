@@ -1,0 +1,15 @@
+# Settings for GitHub Pages, which could turn these pages into a website
+title: om5astro
+description: Shoot, download and stack star frames from an OM SYSTEM OM-5 over its own Wi-Fi
+theme: minima
+header_pages:
+  - install.md
+  - camera.md
+  - shooting.md
+  - stacking.md
+  - commands.md
+  - troubleshooting.md
+  - development.md
+titles_from_headings:      # take each page's title from its first heading, and don't show it twice
+  enabled: true
+  strip_title: true
