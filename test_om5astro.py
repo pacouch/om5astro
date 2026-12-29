@@ -9,6 +9,7 @@ Needs only Python 3. The stacking tests are skipped if Siril isn't installed, an
 Dec one without solve-field. Everything is done in temporary folders: your photos, presets,
 sessions and Siril settings aren't touched.
 """
+import math
 import os
 import re
 import shutil
@@ -22,6 +23,7 @@ import threading
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from datetime import timedelta
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -327,6 +329,20 @@ class Pieces(Case):
         self.assertEqual([om5astro.f_number(x) for x in ("4", "f4", "F/4.0", "2.8", "11")],
                          ["4.0", "4.0", "4.0", "2.8", "11"])
 
+    def test_places_in_the_sky(self):
+        """The ways Stellarium, JPL Horizons and people write RA and Dec."""
+        for text in ("05h 35m 17.3s -05\u00b0 23' 28\"", "5h35m17.30s/-5\u00b023'28.0\"", "05 35 17.30 -05 23 28.0",
+                     "05:35:17.3, \u221205:23:28", "RA 05h 35m 17.3s Dec -05\u00b0 23' 28\" (J2000)",
+                     "83.82208 -5.39111", "5.588139h -5.39111"):
+            ra, dec = om5astro.read_place(text)
+            self.assertAlmostEqual(ra, 83.82208, delta=0.0001, msg=text)
+            self.assertAlmostEqual(dec, -5.39111, delta=0.0001, msg=text)
+        self.assertEqual(om5astro.read_place("83.2000 -0.2000"), (83.2, -0.2))
+        self.assertAlmostEqual(om5astro.read_place("0h 0m 1s -0\u00b0 30' 0\"")[1], -0.5)
+        self.assertEqual(om5astro.show_place(83.82208, -5.39111), "05h 35m 17.3s -05\u00b0 23' 28\"")
+        for text in ("", "83.8", "05h 35m -05\u00b0", "25h 0m 0s 5\u00b0 0' 0\"", "5h 61m 0s 5\u00b0 0' 0\"", "83.8 -95", "q"):
+            self.assertIsNone(om5astro.read_place(text), text)
+
     def test_next_file_name(self):
         courier = om5astro.Courier(None, None, 1)
         today = "123456789ABC"[time.localtime().tm_mon - 1] + time.strftime("%d")
@@ -421,6 +437,52 @@ class Siril(Case):
         self.assertLess(hot, 100, "there are still hot pixels")
 
     @unittest.skipUnless(om5astro.has_solver(), "solve-field isn't installed")
+    def test_comet(self):
+        """Uneven gaps, and cloud at the start and in the middle. The comet should still be sharp."""
+        folder = self.fill(darks=4)
+        minutes = 0, 3, 6, 15, 18, 21, 24, 32, 40
+        times = [simcam.COMET[0] + timedelta(minutes=m) for m in minutes]
+        for n, when in enumerate(times, 1):
+            (folder / "lights" / f"P101{n:04d}.ORF").write_bytes(
+                simcam.picture("lights", n, BIG, when, comet=True, cloud=n in (1, 5)))
+        (folder / "result.fit").write_text("the ordinary stack")
+        first, last = simcam.comet_at(times[0]), simcam.comet_at(times[-1])
+        typed = f"what?\n10h 0m 0s +20 0 0\n{om5astro.show_place(*first)}\n{last[0]:.5f} {last[1]:.5f}\n"
+        with SOLVER:
+            said = self.astro("stack", "--comet", typed=typed)
+        self.assertIn("P1010001.ORF: 2 January 2026, 22:00:00 UTC", said)
+        self.assertIn("That needs an RA and a Dec", said)
+        self.assertIn("10h 00m 00.0s +20\u00b0 00' 00\" isn't in the picture", said)
+        self.assertIn("7 registered", said)
+        self.assertEqual((folder / "result.fit").read_text(), "the ordinary stack")
+        self.assertEqual(sorted(p.name for p in folder.iterdir()), [
+            "bias", "comet.fit", "comet.jpg", "comet.txt", "darks", "flats", "lights", "result.fit", "siril.log"])
+
+        w, h, green = read_fits(folder / "comet.fit")
+        sky = statistics.median(green)
+        grain = 1.48 * statistics.median(abs(v - sky) for v in green)
+        # It stays where it was in whichever light Siril lined the others up with.
+        spots = [[a + s * (n // 5) for a, s in zip(simcam.place(*simcam.comet_at(when), BIG), simcam.SLIP)]
+                 for n, when in enumerate(times, 1)]
+
+        def light(x, y):
+            return green[(h - 1 - y) * w + x] - sky
+        peak, x, y = max((light(x, y), x, y) for x in range(20, w - 20) for y in range(20, h - 20))
+        self.assertLess(min(math.dist((x, y), spot) for spot in spots), 2, "that isn't the comet")
+        self.assertGreater(peak, 20 * grain)
+        across = sum(light(x + n, y) > peak / 2 for n in range(-20, 21))
+        down = sum(light(x, y + n) > peak / 2 for n in range(-20, 21))
+        self.assertLessEqual(max(across, down), 5, "the comet is smeared")
+        stars = sum(light(x, y) > peak / 2 for x in range(20, w - 20) for y in range(20, h - 20)) - across * down
+        self.assertLess(stars, 30, "the stars are still there")
+
+        with SOLVER:                           # the answers are kept, for Enter to use again
+            said = self.astro("stack", "--comet", typed="\n", code=1)
+        self.assertIn(f"(Enter for {om5astro.show_place(*first)})", said)
+        self.assertIn(f"(Enter for {om5astro.show_place(*last)})", said)
+        self.assertIn("nobody there to answer", said)
+
+    @unittest.skipUnless(om5astro.has_solver(), "solve-field isn't installed")
     def test_where(self):
         before = self.own_settings()
         self.fill(lights=1)
@@ -480,7 +542,7 @@ def main():
         sys.exit("No test has that in its name")
     # Most of the time goes on waiting for the camera, so several can share a small computer.
     # The slowest go first, so that none is left running alone at the end.
-    slow = ("test_run", "test_preview", "test_resume", "test_autofocus_noticed", "test_autofocus_left", "test_stack")
+    slow = ("test_run", "test_preview", "test_resume", "test_autofocus_noticed", "test_autofocus_left", "test_comet", "test_stack")
     tests.sort(key=lambda t: next((i for i, s in enumerate(slow) if s in t.id()), len(slow)))
     began, problems, skipped = time.monotonic(), 0, 0
 

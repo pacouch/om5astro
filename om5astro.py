@@ -23,6 +23,7 @@ om5astro.py - shoot, download and stack star frames from an OM SYSTEM OM-5 over 
   python3 om5astro.py fetch --last 5
   python3 om5astro.py stack                             (the latest session)
   python3 om5astro.py stack --session orion
+  python3 om5astro.py stack --comet                     (lined up on a comet, not the stars)
   python3 om5astro.py where                             (RA and Dec of the latest session)
 
 "run" takes the lights, darks, bias and flats that the preset asks for, waiting for you
@@ -31,6 +32,7 @@ to say you're ready before each, and downloads them all at the end.
 --preview keeps a rough stack of the lights so far in live.jpg, in the session's folder, and
 says where the camera is pointing if astrometry.net is installed beside Siril.
 --stack does the full one at the end. Siril can be in Termux's Ubuntu (proot-distro).
+"stack --comet" asks for the comet's RA and Dec at the first and last lights.
 
 Everything is kept in /sdcard/om5astro on a phone, or in an om5astro folder in your home folder
 on a computer. Moving that folder between the two moves your presets and sessions.
@@ -56,16 +58,19 @@ import configparser
 import html
 import http.client
 import json
+import math
 import os
 import re
 import shlex
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import threading
 import time
+from datetime import datetime, timedelta
 from pathlib import Path
 
 PHONE = Path("/sdcard").is_dir()               # Termux, or Ubuntu inside it
@@ -1261,15 +1266,23 @@ def has_solver():
         return False
 
 
-def solver_steps(picture):
-    """Match the stars to a catalogue, for any lens. Works offline, and cleans up in /tmp."""
+def solver_steps(picture, near=None):
+    """Match the stars to a catalogue, for any lens. Works offline, and cleans up in /tmp.
+
+    near is the (RA, Dec, width) in degrees of a picture taken with the same lens of about the same place,
+    which makes it many times quicker.
+    """
+    low, high, where = 1, 100, []
+    if near:
+        low, high = 0.9 * near[2], 1.1 * near[2]
+        where = ["--ra", str(near[0]), "--dec", str(near[1]), "--radius", str(max(10, near[2]))]
     return [*ubuntu("solve-field"), "--no-plots", "--overwrite", "--no-remove-lines", "--uniformize", "0",
-            "--downsample", "2", "--cpulimit", "120", "--scale-units", "degwidth", "--scale-low", "1",
-            "--scale-high", "100", "--dir", "/tmp/om5astro", str(picture)]
+            "--downsample", "2", "--cpulimit", "120", "--scale-units", "degwidth", "--scale-low", str(low),
+            "--scale-high", str(high), *where, "--dir", "/tmp/om5astro", str(picture)]
 
 
-def read_solution(folder, log):
-    """'RA 00h 42m 44s, Dec +41 16 08 ...' from the solver's output, or ''. Kept in where.txt."""
+def field_centre(log):
+    """'RA 00h 42m 44s, Dec +41 16 08 ...' from the solver's output, or ''."""
     at = re.search(r"Field center: \(RA H:M:S, Dec D:M:S\) = \((\d+):(\d+):([\d.]+), ([+-]?\d+):(\d+):([\d.]+)\)", log)
     size = re.search(r"Field size: ([\d.]+) x ([\d.]+) (\w+)", log)
     if not at:
@@ -1277,38 +1290,58 @@ def read_solution(folder, log):
     text = f"RA {at[1]}h {at[2]}m {float(at[3]):02.0f}s, Dec {at[4]}\u00b0 {at[5]}' {float(at[6]):02.0f}\""
     if size:
         text += f" ({float(size[1]):.1f} x {float(size[2]):.1f} {size[3]} across)"
-    (folder / "where.txt").write_text(text + "\n", encoding="utf-8")
     return text
 
 
-def cmd_where(cam, args):
-    """Say where a session's pictures point, from its stack, its preview or its first light."""
+def read_solution(folder, log):
+    """The same, kept in where.txt."""
+    text = field_centre(log)
+    if text:
+        (folder / "where.txt").write_text(text + "\n", encoding="utf-8")
+    return text
+
+
+def need_solver():
     if not siril_command():
         raise CameraError(NO_SIRIL + " (apt install siril)")
     if not has_solver():
         raise CameraError("the star matcher isn't installed. In Ubuntu, on home Wi-Fi:\n"
                           "  apt install -y --no-install-recommends astrometry.net astrometry-data-tycho2")
+
+
+def output(command):
+    """What a command prints."""
+    return subprocess.run(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, text=True, errors="replace").stdout
+
+
+def sketch(folder, light, picture):
+    """Save a half-size JPEG of one light. picture is its path without the .jpg. Returns how many stars it has."""
+    work = folder / "quick"
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir()
+    (work / "one.ssf").write_text(f"requires 1.2.0\nset16bits\ncd quick\nload ../lights/{light.name}\n"
+                                  f"extract_Green\nload Green_{light.stem}\nfindstar\nautostretch\n"
+                                  f"savejpg {picture} 90\nclose\n")
+    stars = re.search(r"Found (\d+) .*stars", output(siril_run(folder, work, work / "one.ssf")))
+    shutil.rmtree(work, ignore_errors=True)
+    return int(stars[1]) if stars else 0
+
+
+def cmd_where(cam, args):
+    """Say where a session's pictures point, from its stack, its preview or its first light."""
+    need_solver()
     folder = args.folder.resolve()
     print(f"Session: {folder.name}")
     pictures = [p for p in (folder / "preview.jpg", folder / "live.jpg") if p.exists()]
     lights = sorted(p for p in folder.glob("lights/*") if p.suffix.upper() == RAW)
     if not pictures and lights:
-        work = folder / "quick"
-        shutil.rmtree(work, ignore_errors=True)
-        work.mkdir()
-        (work / "one.ssf").write_text(f"requires 1.2.0\nset16bits\ncd quick\nload ../lights/{lights[0].name}\n"
-                                      f"extract_Green\nload Green_{lights[0].stem}\nautostretch\n"
-                                      "savejpg ../live 90\nclose\n")
-        subprocess.run(siril_run(folder, work, work / "one.ssf"),
-                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        shutil.rmtree(work, ignore_errors=True)
+        sketch(folder, lights[0], "../live")
         pictures = [p for p in [folder / "live.jpg"] if p.exists()]
     if not pictures:
         raise CameraError("there are no lights in it that Siril can open")
     for picture in pictures:
-        log = subprocess.run(solver_steps(picture), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                             stderr=subprocess.STDOUT, text=True, errors="replace").stdout
-        found = read_solution(folder, log)
+        found = read_solution(folder, output(solver_steps(picture)))
         if found:
             print(f"The centre of {picture.name} is\n  {found}")
             return
@@ -1549,9 +1582,191 @@ def find_bias(folder):
     return None
 
 
+def taken_at(raw):
+    """When a raw was taken, and whether that is UTC, from the EXIF data inside it."""
+    try:
+        with open(raw, "rb") as f:
+            def entries(at):
+                f.seek(at)
+                block = f.read(12 * struct.unpack("<H", f.read(2))[0])
+                return {tag: value for tag, _, _, value in struct.iter_unpack("<HHII", block)}
+
+            def text(at, size):
+                f.seek(at)
+                return f.read(size).decode("latin-1")
+
+            f.seek(4)
+            exif = entries(entries(struct.unpack("<I", f.read(4))[0])[0x8769])
+            when = datetime.strptime(text(exif[0x9003], 19), "%Y:%m:%d %H:%M:%S")
+            ahead = re.fullmatch(r"([+-]\d\d):(\d\d)", text(exif[0x9011], 6) if 0x9011 in exif else "")
+    except (OSError, KeyError, ValueError, struct.error):
+        raise CameraError(f"{raw.name} doesn't say when it was taken") from None
+    if ahead:
+        when -= timedelta(minutes=60 * int(ahead[1]) + int(ahead[1][0] + ahead[2]))
+    return when, bool(ahead)
+
+
+def read_place(text):
+    """(RA, Dec) in degrees from 05h 35m 17.3s -05\u00b0 23' 28", 05:35:17.3 -05:23:28 or 83.822 -5.391. Or None."""
+    text = re.sub(r"j2000(\.0)?", "", text.lower()).replace("\u2212", "-")
+    parts = re.findall(r"[+-]?\d+(?:\.\d+)?", text)
+    if len(parts) not in (2, 4, 6):
+        return None
+    half = len(parts) // 2
+    numbers = [abs(float(p)) for p in parts]
+    ra, dec = (sum(n / 60 ** i for i, n in enumerate(half_of)) for half_of in (numbers[:half], numbers[half:]))
+    if half > 1 or "h" in text:                # hours, not degrees
+        ra *= 15
+    if any(p[0] == "-" for p in parts[:half] + parts[half + 1:]) or ra >= 360 or dec > 90 \
+            or any(n >= 60 for n in numbers[1:half] + numbers[half + 1:]):
+        return None
+    return ra, -dec if parts[half][0] == "-" else dec
+
+
+def show_place(ra, dec):
+    tenths, seconds = round(ra * 2400) % 864000, round(abs(dec) * 3600)
+    return (f"{tenths // 36000:02d}h {tenths // 600 % 60:02d}m {tenths % 600 / 10:04.1f}s "
+            f"{'-' if dec < 0 else '+'}{seconds // 3600:02d}\u00b0 {seconds // 60 % 60:02d}' {seconds % 60:02d}\"")
+
+
+class Solved:
+    """A light whose stars have been matched, so it knows which pixel a place in the sky is at."""
+    def __init__(self, folder, light, near=None):
+        self.light = light
+        picture = folder / f"solve-{light.stem}.jpg"
+        stars = sketch(folder, light, f"../{picture.stem}")
+        # On a cloudy light the solver would spend two minutes trying to match the noise.
+        log = output(solver_steps(picture, near)) if stars >= 6 and picture.exists() else ""
+        picture.unlink(missing_ok=True)
+        self.centre = field_centre(log)
+        self.wcs = f"/tmp/om5astro/{picture.stem}.wcs"
+        about = output([*ubuntu("wcsinfo"), self.wcs]) if self.centre else ""
+        found = dict(re.findall(r"^(\w+) (-?[\d.]+)$", about, re.M))
+        width, height, scale, ra, dec = (float(found.get(k, 0)) for k in
+                                         ("imagew", "imageh", "pixscale", "ra_center", "dec_center"))
+        self.width, self.height = 2 * width, 2 * height
+        self.near = ra, dec, width * scale / 3600
+
+    def pixel(self, place):
+        """(x, y) in the full-size light, from its top left corner. Beyond its edges too, but None if far away."""
+        at = re.search(r"pixel \((-?[\d.]+), (-?[\d.]+)\)",
+                       output([*ubuntu("wcs-rd2xy"), "-w", self.wcs, "-r", str(place[0]), "-d", str(place[1])]))
+        return tuple(2 * (float(v) - 1) + 0.5 for v in at.groups()) if at else None       # the sketch was half-size
+
+    def shows(self, place):
+        at = self.pixel(place)
+        return bool(at) and 0 <= at[0] < self.width and 0 <= at[1] < self.height
+
+
+class Comet:
+    """Where the comet was at the first and last lights, for lining the lights up on it."""
+    def __init__(self, folder, lights):
+        need_solver()
+        self.lights = lights                   # in order of name, as Siril numbers them
+        self.times = [taken_at(p) for p in lights]
+        order = sorted(range(len(lights)), key=lambda n: self.times[n])
+        self.first, self.last = order[0], order[-1]
+        if self.times[self.first] == self.times[self.last]:
+            raise CameraError("the lights were all taken at the same moment, so the comet can't have moved")
+        print("Matching the stars in the first and last lights...", flush=True)
+        self.solved = []
+        for way in (order, order[::-1]):       # one of these could be cloudy, so try a few
+            near = self.solved[0].near if self.solved else None       # the comet is in both, so they can't be far apart
+            found = next((s for s in (Solved(folder, lights[n], near) for n in way[:3]) if s.width), None)
+            if not found:
+                raise CameraError(f"couldn't match the stars in the {'first' if way is order else 'last'} few lights. "
+                                  "They need a dozen or so sharp ones, without trails or cloud")
+            self.solved.append(found)
+        self.ask(folder / "comet.txt")
+
+    def ask(self, kept):
+        before = {}
+        try:
+            for line in kept.read_text().splitlines():
+                name, ra, dec = line.split()
+                before[name] = float(ra), float(dec)
+        except (OSError, ValueError):
+            pass
+        print("\nLook up the comet's RA and Dec (J2000) at the two times below, both from the same place, such as\n"
+              "Stellarium or JPL Horizons. Type them like 05h 35m 17.3s -05\u00b0 23' 28\" or 83.8221 -5.3911")
+        self.places = []
+        for word, n, solved in zip(("First", "Last"), (self.first, self.last), self.solved):
+            name, (when, utc) = self.lights[n].name, self.times[n]
+            print(f"\n{word} light, {name}: {when.day} {when:%B %Y, %H:%M:%S} {'UTC' if utc else 'by the camera'}")
+            old = before.get(name)
+            while True:
+                answer = ask("RA and Dec" + (f" (Enter for {show_place(*old)})" if old else "") + ": ")
+                place = old if old and not answer else read_place(answer)
+                if not place:
+                    print("  That needs an RA and a Dec, such as 05h 35m 17.3s -05\u00b0 23' 28\"")
+                elif not solved.shows(place):
+                    print(f"  {show_place(*place)} isn't in the picture. The centre is\n  {solved.centre}")
+                else:
+                    break
+            self.places.append(place)
+        kept.write_text("".join(f"{self.lights[n].name} {ra:.6f} {dec:.6f}\n"
+                                for n, (ra, dec) in zip((self.first, self.last), self.places)))
+        self.paths = [(s.light, [s.pixel(p) for p in self.places]) for s in self.solved]
+        if not all(all(ends) for _, ends in self.paths):
+            raise CameraError("those two places are too far apart for one comet in one night")
+        moved = math.dist(*self.paths[0][1])
+        print(f"\nThe comet moves {moved:.0f} pixels between those two lights"
+              + (", so this will look much like the ordinary stack" if moved < 3 else ""))
+
+    def follow(self, seq):
+        """Add the comet's movement to Siril's star alignment, so the comet stays still instead of the stars.
+
+        Siril has no command for this. Each R line of its .seq file ends with the nine numbers that
+        carry a light's pixels to where they are in the reference light, all 0 if it couldn't be lined up.
+        """
+        text = seq.read_text()
+        reference = re.search(r"^S '.*?'(?: -?\d+){4} (\d+)", text, re.M)
+        lines = list(re.finditer(r"^(R\S+ .*H )(.+)$", text, re.M))
+        if not reference or len(lines) != len(self.lights):
+            raise CameraError(f"couldn't read Siril's alignment in {seq}")
+        carry = [[float(v) for v in line[2].split()] for line in lines]
+
+        def carried(h, at):
+            x, y, w = (h[i] * at[0] + h[i + 1] * at[1] + h[i + 2] for i in (0, 3, 6))
+            return x / w, y / w
+
+        paths = []                             # from its first place to its last, by each solved light
+        for light, ends in self.paths:
+            h = carry[self.lights.index(light)]
+            if h[8]:
+                (x0, y0), (x1, y1) = (carried(h, at) for at in ends)
+                paths.append((x1 - x0, y1 - y0))
+        if not paths:
+            raise CameraError("Siril couldn't line up the first or last lights with the others, so the comet "
+                              "can't be followed")
+        across, down = (sum(p[i] for p in paths) / len(paths) for i in (0, 1))
+        start, whole = self.times[self.first][0], self.times[self.last][0] - self.times[self.first][0]
+        still = self.times[int(reference[1])][0]
+        for n, h in enumerate(carry):
+            gone = (self.times[n][0] - still) / whole
+            for i in range(3):
+                h[i] -= across * gone * h[6 + i]
+                h[3 + i] -= down * gone * h[6 + i]
+        numbers = iter(carry)
+        seq.write_text(re.sub(r"^(R\S+ .*H ).+$", lambda line: line[1] + " ".join(f"{v:.9g}" for v in next(numbers)),
+                              text, flags=re.M))
+
+
+def siril_steps(out, work, script, steps, log="w"):
+    """Run these steps in Siril, adding what it says to siril.log. Returns that too."""
+    script.write_text("\n".join(steps) + "\n")
+    said = subprocess.run(siril_run(out, work, script), stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+    with open(out / "siril.log", log) as f:
+        f.write(said.stdout)
+    if said.returncode or "Script execution finished successfully" not in said.stdout:
+        raise CameraError(f"Siril failed. The end of {out}/siril.log:\n" + said.stdout[-600:])
+    return said.stdout
+
+
 def cmd_stack(cam, args):
     out = args.folder.resolve()
-    lights = [p for p in out.glob("lights/*") if p.suffix.upper() == RAW]
+    lights = sorted(p for p in out.glob("lights/*") if p.suffix.upper() == RAW)
     darks = [p for p in out.glob("darks/*") if p.suffix.upper() == RAW]
     if len(lights) < 3:
         raise CameraError(f"need at least 3 light frames in {out}/lights, found {len(lights)}")
@@ -1570,6 +1785,8 @@ def cmd_stack(cam, args):
     free = shutil.disk_usage(out).free / 1e9
     if free < 0.3 * len(lights):
         raise CameraError(f"about {0.3 * len(lights):.0f} GB free space needed, {free:.0f} GB available")
+    comet = Comet(out, lights) if getattr(args, "comet", False) else None
+    name, picture = ("comet", "comet") if comet else ("result", "preview")
 
     steps = ["requires 1.2.0", "set16bits"]
     if use_darks:
@@ -1584,31 +1801,31 @@ def cmd_stack(cam, args):
     fix = (" -dark=dark_stacked -cc=dark" if use_darks else " -bias=bias_stacked" if bias else "") \
         + (" -flat=flat_stacked -equalize_cfa" if bias else "")
     steps += ["cd lights", "convert light -out=../process", "cd ../process",
-              f"calibrate light{fix}{' -cfa' if fix else ''} -debayer",
-              "register pp_light",
-              "stack r_pp_light rej 3 3 -norm=addscale -fastnorm -output_norm -out=../result",
-              "cd ..", "load result", "autostretch", "savejpg preview 95", "close"]
-    script = out / "stack.ssf"
-    script.write_text("\n".join(steps) + "\n")
+              f"calibrate light{fix}{' -cfa' if fix else ''} -debayer"]
+    finish = [f"stack r_pp_light rej 3 3 -norm=addscale -fastnorm -output_norm -out=../{name}",
+              "cd ..", f"load {name}", "autostretch", f"savejpg {picture} 95", "close"]
     work = out / "process"                     # only ever holds Siril's temporary files
     if work.exists():
         shutil.rmtree(work)
     work.mkdir()
     extras = ([f"{len(darks)} darks"] if use_darks else []) + \
              ([f"{flats} flats", f"{count_raws(bias)} bias"] if bias else [])
-    print(f"Stacking {out.name}: {len(lights)} lights" + (f" with {', '.join(extras)}" if extras else ""))
+    print(f"Stacking {out.name}{' on the comet' if comet else ''}: {len(lights)} lights"
+          + (f" with {', '.join(extras)}" if extras else ""), flush=True)
     began = time.monotonic()
-    run = subprocess.run(siril_run(out, work, script), stdin=subprocess.DEVNULL,
-                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
-    (out / "siril.log").write_text(run.stdout)
-    if run.returncode or "Script execution finished successfully" not in run.stdout:
-        raise CameraError(f"Siril failed. The end of {out}/siril.log:\n" + run.stdout[-600:])
-    for line in run.stdout.splitlines():
+    if comet:
+        said = siril_steps(out, work, work / "align.ssf", steps + ["register pp_light -2pass", "close"])
+        comet.follow(work / "pp_light_.seq")
+        siril_steps(out, work, work / "comet.ssf",
+                    ["requires 1.2.0", "set16bits", "cd process", "seqapplyreg pp_light", *finish], log="a")
+    else:
+        said = siril_steps(out, work, out / "stack.ssf", steps + ["register pp_light", *finish])
+    for line in said.splitlines():
         if "registered." in line:
             print(" ", line.replace("log: ", ""))
     shutil.rmtree(work, ignore_errors=True)
     print(f"  Siril took {(time.monotonic() - began) / 60:.1f} min")
-    print(f"Done: {out}/preview.jpg to look at, {out}/result.fit to edit")
+    print(f"Done: {out}/{picture}.jpg to look at, {out}/{name}.fit to edit")
 
 
 def main():
@@ -1656,6 +1873,9 @@ def main():
     f = sub.add_parser("fetch", help="download the newest raws already on the card")
     f.add_argument("--last", type=int, required=True)
     k = sub.add_parser("stack", help="stack what has been downloaded")
+    k.add_argument("--comet", action="store_true",
+                   help="line the lights up on a comet instead of the stars. Asks for its RA and Dec at "
+                        "the first and last lights, and makes comet.fit and comet.jpg")
     w = sub.add_parser("where", help="RA and Dec of the centre of a session's pictures")
     for p in (s, f):
         g = p.add_mutually_exclusive_group()

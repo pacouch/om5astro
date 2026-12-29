@@ -11,7 +11,7 @@ It never deletes anything from the camera's card.
 - An OM SYSTEM OM-5
 - Python 3. No extra Python packages are needed.
 - Siril 1.2 or newer, for stacking and the live preview.
-- Optional: Astrometry.net, to work out where the camera is pointing.
+- Optional: Astrometry.net, to work out where the camera is pointing and to stack on a comet.
 
 ## Install on an Ubuntu laptop
 
@@ -70,6 +70,18 @@ Then it downloads what is left and makes the stack. Ctrl+C ends the current stag
 astro run --resume
 ```
 
+## Stack on a comet
+
+A comet drifts against the stars, so the ordinary stack blurs it. This lines the lights up on the comet instead:
+
+```bash
+astro stack --comet
+```
+
+It shows when the first and last lights were taken, and asks for the comet's RA and Dec at those two times. Look up both in the same place, such as Stellarium or [JPL Horizons](https://ssd.jpl.nasa.gov/horizons/), using J2000 coordinates. You can type them like `05h 35m 17.3s -05° 23' 28"` or `83.8221 -5.3911`.
+
+It makes `comet.fit` and `comet.jpg`, and leaves the ordinary stack alone. The times come from the camera's clock, so set that before you shoot.
+
 ## Commands
 
 | Command | What it does |
@@ -80,6 +92,7 @@ astro run --resume
 | `setup` | Sets the camera up without shooting |
 | `fetch --last 5` | Downloads the newest 5 raws on the card |
 | `stack` | Stacks the latest session |
+| `stack --comet` | Stacks it lined up on a comet instead of the stars |
 | `where` | RA and Dec of the centre of the latest session's pictures |
 | `sessions`, `presets` | Lists what has been shot, or the presets |
 | `probe`, `trial` | Checks what the camera supports, or tests the shutter |
@@ -109,6 +122,7 @@ om5astro/
     live.jpg       the rough stack so far, with --preview
     preview.jpg    the finished stack, to look at
     result.fit     the finished stack, to edit in Siril
+    comet.jpg, comet.fit    the same, lined up on a comet
 ```
 
 Stacking needs about 0.3 GB of free space for each light, mostly temporary.

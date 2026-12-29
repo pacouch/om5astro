@@ -19,6 +19,7 @@ import sys
 import threading
 import time
 from array import array
+from datetime import datetime
 from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
@@ -29,6 +30,8 @@ SKY, FLAT = 180, 1900                          # brightness in the middle, befor
 TRAIL = 3                                      # a satellite crosses this light
 SLIP = 6.7, 3.9                                # pixels the tracker slips by, every fifth frame. In between it holds
                                                # still, so hot pixels stay put and only the darks can remove them
+COMET = datetime(2026, 1, 2, 22, 0), 83.35, -5.75, 0.012, 0.006     # when, RA and Dec, and degrees a minute. It
+                                               # moves far faster than a real one
 
 # RA, Dec and magnitude, from the Tycho-2 catalogue
 STARS = [tuple(map(float, s.split(","))) for s in """
@@ -54,19 +57,28 @@ STARS = [tuple(map(float, s.split(","))) for s in """
 
 # ---- pictures --------------------------------------------------------------
 
+def place(ra, dec, size):
+    """(x, y) in a picture this size, with north up and east to the left."""
+    scale = size[0] / math.radians(WIDTH)
+    r0, d0 = math.radians(RA), math.radians(DEC)
+    r, d = math.radians(ra) - r0, math.radians(dec)
+    c = math.sin(d0) * math.sin(d) + math.cos(d0) * math.cos(d) * math.cos(r)
+    x = math.cos(d) * math.sin(r) / c
+    y = (math.cos(d0) * math.sin(d) - math.sin(d0) * math.cos(d) * math.cos(r)) / c
+    return size[0] / 2 - x * scale, size[1] / 2 - y * scale
+
+
 @lru_cache(None)
 def star_places(size):
-    """[(x, y, brightness)] in a picture this size, with north up and east to the left."""
-    scale, found = size[0] / math.radians(WIDTH), []
-    r0, d0 = math.radians(RA), math.radians(DEC)
-    for ra, dec, mag in STARS:
-        r, d = math.radians(ra) - r0, math.radians(dec)
-        c = math.sin(d0) * math.sin(d) + math.cos(d0) * math.cos(d) * math.cos(r)
-        x = math.cos(d) * math.sin(r) / c
-        y = (math.cos(d0) * math.sin(d) - math.sin(d0) * math.cos(d) * math.cos(r)) / c
-        found.append((size[0] / 2 - x * scale, size[1] / 2 - y * scale,
-                      min(3000, 2000 * 10 ** (-0.4 * (mag - 7)))))
-    return found
+    """[(x, y, brightness)] in a picture this size."""
+    return [(*place(ra, dec, size), min(3000, 2000 * 10 ** (-0.4 * (mag - 7)))) for ra, dec, mag in STARS]
+
+
+def comet_at(when):
+    """The comet's RA and Dec."""
+    start, ra, dec, east, north = COMET
+    minutes = (when - start).total_seconds() / 60
+    return ra + east * minutes, dec + north * minutes
 
 
 @lru_cache(None)
@@ -105,13 +117,14 @@ def background(kind, size):
     return out
 
 
-def picture(kind, n, size):
+def picture(kind, n, size, when=None, comet=False, cloud=False):
     """Frame number n, as the bytes of a raw file."""
+    when = when or datetime.now()
     w, h = size
     out = background(kind, size)[:]
-    if kind == "lights":
+    if kind == "lights" and not cloud:
         through = glass(size)
-        for x, y, bright in star_places(size):
+        for x, y, bright in star_places(size) + ([(*place(*comet_at(when), size), 900)] if comet else []):
             x, y = x + SLIP[0] * (n // 5), y + SLIP[1] * (n // 5)
             for py in range(max(0, int(y) - 6), min(h, int(y) + 8)):
                 for px in range(max(0, int(x) - 6), min(w, int(x) + 8)):
@@ -125,14 +138,14 @@ def picture(kind, n, size):
     grain = noise({"lights": 12, "flats": 40}.get(kind, 3))
     start = random.Random(f"{kind}{n}").randrange(len(grain))
     grain = (grain[start:] + grain * (w * h // len(grain) + 1))[:w * h]
-    return raw_file(array("H", (min(WHITE, a + b) for a, b in zip(out, grain))), size)
+    return raw_file(array("H", (min(WHITE, a + b) for a, b in zip(out, grain))), size, when)
 
 
 def trail_at(x):
     return 100 + x * 2 // 5
 
 
-def raw_file(pixels, size):
+def raw_file(pixels, size, when):
     """A plain DNG. Siril goes by what is inside a raw, so it can be called .ORF."""
     w, h = size
     data = struct.pack(f"<{w * h}H", *pixels)
@@ -141,6 +154,7 @@ def raw_file(pixels, size):
             (262, short, [32803]), (271, letters, b"OM Digital Solutions\0"), (272, letters, b"OM-5\0"),
             (273, whole, [0]), (274, short, [1]), (277, short, [1]), (278, whole, [h]),
             (279, whole, [len(data)]), (284, short, [1]), (33421, short, [2, 2]), (33422, "B", [0, 1, 1, 2]),
+            (34665, whole, [0]),               # where the date is
             (50706, "B", [1, 4, 0, 0]), (50707, "B", [1, 1, 0, 0]), (50708, letters, b"OM-5\0"),
             (50714, short, [BLACK]), (50717, short, [WHITE]),
             (50721, "i", [9, 10, -3, 10, -1, 10, -4, 10, 12, 10, 2, 10, -1, 10, 2, 10, 6, 10]),    # colour matrix
@@ -151,14 +165,17 @@ def raw_file(pixels, size):
     long = {tag: v if t == letters else struct.pack(f"<{len(v)}{t[0]}", *v) for tag, t, v in tags}
     start = after + sum(len(b) + len(b) % 2 for b in long.values() if len(b) > 4)
     for tag, t, values in tags:
-        body = struct.pack("<I", start) if tag == 273 else long[tag]
+        body = struct.pack("<I", start + len(data) * (tag == 34665)) if tag in (273, 34665) else long[tag]
         if len(body) > 4:
             where = struct.pack("<I", after + len(extra))
             extra += body + b"\0" * (len(body) % 2)
         else:
             where = body.ljust(4, b"\0")
         entries += struct.pack("<HHI", tag, numbers[t], len(values) // (2 if t in ("II", "i") else 1)) + where
-    return b"II*\0" + struct.pack("<IH", 8, len(tags)) + entries + struct.pack("<I", 0) + extra + data
+    at = start + len(data) + 2 + 12 * 2 + 4    # the date and the offset from UTC, as the real camera stores them
+    exif = struct.pack("<HHHIIHHIII", 2, 36867, 2, 20, at, 36881, 2, 7, at + 20, 0) \
+        + f"{when:%Y:%m:%d %H:%M:%S}\0+00:00\0".encode()
+    return b"II*\0" + struct.pack("<IH", 8, len(tags)) + entries + struct.pack("<I", 0) + extra + data + exif
 
 
 # ---- the camera ------------------------------------------------------------
