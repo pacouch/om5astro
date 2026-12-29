@@ -519,8 +519,7 @@ class Camera:
         start = time.monotonic()
         try:
             got, total = self.receive(path, part)
-        except Refused as e:
-            print(f"      {target.name}: camera wouldn't send it yet ({e})", flush=True)
+        except Refused:
             return "missing"
         except (OSError, http.client.HTTPException) as e:
             got, total, why = 0, 0, f"stalled: {e}"
@@ -534,6 +533,16 @@ class Camera:
         self.learn(total / 1e6, took)
         print(f"      {target.name}: {total / 1e6:.1f} MB in {took:.0f}s, sent while shooting", flush=True)
         return "done"
+
+
+def next_day(path):
+    """The same file name with the camera's date a day later, or '' if it has no date. PC31 becomes P101."""
+    m = re.fullmatch(r"(.*/.)([1-9A-C])(\d\d)(\d{4}\.\w+)", path)
+    try:
+        day = datetime(time.localtime().tm_year, "123456789ABC".index(m[2]) + 1, int(m[3])) + timedelta(days=1)
+    except (TypeError, ValueError):
+        return ""
+    return f"{m[1]}{'123456789ABC'[day.month - 1]}{day.day:02d}{m[4]}"
 
 
 class Courier:
@@ -553,11 +562,26 @@ class Courier:
             self.queue.append(path)
 
     def next_name(self):
-        m = re.fullmatch(r"(.*/)(.)(.{3})(\d{4})(\.\w+)", self.last or "")
-        if not m or m[4] == "9999":
+        m = re.fullmatch(r"(.*/.{4})(\d{4})(\.\w+)", self.last or "")
+        if not m or m[2] == "9999":
             return None                        # leave the rest to the check at the end
-        today = "123456789ABC"[time.localtime().tm_mon - 1] + time.strftime("%d")
-        return f"{m[1]}{m[2]}{today}{int(m[4]) + 1:04d}{m[5]}"
+        return f"{m[1]}{int(m[2]) + 1:04d}{m[3]}"
+
+    def send(self, path):
+        """Fetch a finished frame, trying the next day's name too, as it may be past midnight on the camera.
+
+        The camera's own date is used, not ours: its clock may be on UTC, or a little slow.
+        """
+        result, later = self.cam.grab(path, self.folder), next_day(path)
+        if result == "missing" and later:
+            result = self.cam.grab(later, self.folder)
+            if result == "done":               # so the ones after it have that date too
+                old, new = path[:-8], later[:-8]
+                self.queue = [p.replace(old, new) for p in self.queue]
+                self.last = self.last and self.last.replace(old, new)
+        if result == "missing":
+            print(f"      {path.rsplit('/', 1)[1]}: camera wouldn't send it yet", flush=True)
+        return result
 
     def fits(self, seconds):
         """Will a whole raw arrive in this long, going by the speeds seen so far?"""
@@ -566,7 +590,7 @@ class Courier:
     def work(self, deadline=None):
         """Send what fits before the deadline, or everything waiting if there isn't one."""
         while self.queue and (deadline is None or self.fits(deadline - time.monotonic())):
-            if self.cam.grab(self.queue[0], self.folder) == "failed":
+            if self.send(self.queue[0]) == "failed":
                 print("      Leaving the other downloads until the end, to protect the shooting", flush=True)
                 self.queue, self.every = [], 10 ** 9
                 return

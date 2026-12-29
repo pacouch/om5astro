@@ -174,6 +174,15 @@ class Shooting(Case):
         self.assertCountEqual([name for name, _ in self.cam.sent], [name for name, _, _ in self.cam.shots])
         self.check_files(self.session())
 
+    def test_downloads_when_the_camera_has_another_date(self):
+        """Its date is in the file names. Here it is a day behind ours, then passes midnight."""
+        self.camera(midnight_at=4)
+        said = self.astro("shoot", "--seconds", 2, "--frames", 5, "--wait", *QUICK)
+        days = [name[:4] for name, _, _ in self.cam.shots]
+        self.assertTrue(days[0] == days[2] != days[3] == days[4], days)
+        self.assertEqual(said.count("sent while shooting"), 4, said)          # the last has no exposure to go with
+        self.check_files(self.session())
+
 
 class Trouble(Case):
     def test_card_out(self):
@@ -345,11 +354,13 @@ class Pieces(Case):
 
     def test_next_file_name(self):
         courier = om5astro.Courier(None, None, 1)
-        today = "123456789ABC"[time.localtime().tm_mon - 1] + time.strftime("%d")
         courier.last = "/DCIM/100OMSYS/P1010041.ORF"
-        self.assertEqual(courier.next_name(), f"/DCIM/100OMSYS/P{today}0042.ORF")
+        self.assertEqual(courier.next_name(), "/DCIM/100OMSYS/P1010042.ORF")
         courier.last = "/DCIM/100OMSYS/P1019999.ORF"
         self.assertIsNone(courier.next_name())
+        for day, after in ("PC31", "P101"), ("P131", "P201"), ("P930", "PA01"), ("PA09", "PA10"):
+            self.assertEqual(om5astro.next_day(f"/DCIM/100OMSYS/{day}0042.ORF"), f"/DCIM/100OMSYS/{after}0042.ORF")
+        self.assertEqual(om5astro.next_day("/DCIM/100OMSYS/ASTR0042.ORF"), "")
 
 
 # ---- Siril -----------------------------------------------------------------

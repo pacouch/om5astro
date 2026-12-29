@@ -186,13 +186,14 @@ class SimCamera(ThreadingHTTPServer):
 
     def __init__(self, port=0, lights=10 ** 6, size=(64, 48), rate=20.0,
                  refuse_mode_a=False, vanish_at=0, vanish_for=6, break_download=False,
-                 autofocus=False):
+                 autofocus=False, midnight_at=0):
         super().__init__(("127.0.0.1", port), Handler)
         self.lights, self.size, self.rate = lights, size, rate
         self.refuse_mode_a = refuse_mode_a     # as it might with the dial on M
         self.vanish_at, self.vanish_for = vanish_at, vanish_for    # drop the link after this frame
         self.break_download = break_download   # drop the link halfway through the first download
         self.autofocus = autofocus             # won't shoot with the lens cap on
+        self.midnight_at = midnight_at         # its clock is a day behind until this frame
         self.asked = []                        # every request: path and query
         self.shots = []                        # (file name, kind, {setting: value})
         self.sent = []                         # (file name, was the shutter open)
@@ -245,7 +246,8 @@ class SimCamera(ThreadingHTTPServer):
         self.exposing = True
         time.sleep(seconds)
         self.exposing = False
-        n, t = len(self.shots) + 1, time.localtime()
+        n = len(self.shots) + 1
+        t = time.localtime(time.time() - 86400 * (n < self.midnight_at))
         name = f"P{'123456789ABC'[t.tm_mon - 1]}{t.tm_mday:02d}{n:04d}.ORF"
         self.card[f"/DCIM/100OMSYS/{name}"] = (picture(kind, n, self.size),
                                                (t.tm_year - 1980) << 9 | t.tm_mon << 5 | t.tm_mday,
