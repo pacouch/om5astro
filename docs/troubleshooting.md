@@ -10,6 +10,8 @@
 | It says the camera autofocused, or couldn't focus | Switch to manual focus, focus by hand, then press Enter |
 | "The first frame made no raw file" | Check manual focus, RAW quality and that the card isn't full |
 | Frames take twice as long | Turn off noise reduction on the camera |
+| "These flats will be dim" | The camera wouldn't change its exposure compensation. The flats still work, but take 30 or more |
+| "Couldn't put the exposure compensation back" | Set it to 0 on the camera, or your ordinary pictures will come out too bright |
 | Downloads are slow | Turn off power saving on the camera. On a phone, keep the screen on and Termux in front |
 
 ## Stacking

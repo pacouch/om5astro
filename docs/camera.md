@@ -2,7 +2,7 @@
 
 ## Settings to make by hand
 
-The script sets the mode, drive, shutter, ISO and aperture. It can't change these, so set them on the camera:
+The script sets the mode, drive, shutter, ISO and aperture. For flats it also raises the exposure compensation, and puts it back afterwards. It can't change these, so set them on the camera:
 
 | Setting | Set it to | Why |
 | --- | --- | --- |

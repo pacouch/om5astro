@@ -155,6 +155,7 @@ flats = 15
 bias = 15
 """
 FLAT_ISO = 200                                 # for flats, and the bias frames that go with them
+FLAT_STOPS = 2.0                               # how much brighter than the camera's own choice to make flats
 KINDS = ("lights", "darks", "flats", "bias")
 ORDER = ("lights", "darks", "bias", "flats")   # the cap goes on once, and flats can wait for dawn
 GET_READY = {
@@ -197,6 +198,7 @@ class Camera:
         self.host, self.port = host, int(port or 80)
         self.view = None                       # socket receiving live view, when in use
         self.asked = 0.0                       # when we last asked for a picture
+        self.usual_brightness = None           # the exposure compensation to go back to after flats
         self.rate = last_speed()               # MB/s, updated with every download
         self.awake = False
         self.began = time.monotonic()
@@ -342,13 +344,51 @@ class Camera:
         if not quiet:
             print(f"  {label}: {wanted} (was {current})")
 
+    def brighten(self, stops, quiet=False):
+        """Have mode A expose this much more than it would choose, or as near as the camera offers.
+
+        Left alone, its mid grey fills only 3 to 8% of a raw, which makes flats grainy. They still work like
+        that, so carry on if it can't be changed. The choices depend on the mode: in M there is only 0.0.
+        """
+        _, current, offered = self.properties().get("expcomp", (False, "", []))
+        offered = [v for v in offered if re.fullmatch(r"[+-]?\d+(\.\d+)?", v)]
+        best = min(offered, key=lambda v: abs(float(v) - stops), default="0")
+        try:
+            if float(best) <= 0:
+                raise CameraError("not offered")
+            if current != best:
+                self.usual_brightness = current
+            elif self.usual_brightness is None:
+                self.usual_brightness = "0.0"  # left like this by a run that was cut short
+            self.ensure("expcomp", best, "exposure compensation", quiet)
+        except NoAnswer:
+            raise
+        except CameraError as e:
+            if not quiet:
+                print(f"  exposure compensation: can't be changed ({e}).\n"
+                      "  These flats will be dim, so 30 or more would be better")
+
+    def stop_brightening(self):
+        """Put that back, or it would brighten your ordinary pictures too."""
+        if self.usual_brightness is None:
+            return
+        try:
+            self.request("/get_connectmode.cgi", timeout=5, tries=1)       # don't wait long for a lost camera
+            self.enter_rec([("takemode", "A", "mode")], quiet=True)
+            self.ensure("expcomp", self.usual_brightness, "exposure compensation", quiet=True)
+        except CameraError:
+            print("Couldn't put the exposure compensation back. Set it to 0 on the camera before taking other pictures")
+
     # ---- shutter ---------------------------------------------------------
     def enter_rec(self, settings, method="", quiet=False):
         """Go to recording mode by way of playback, apply settings, start live view if needed."""
         self.mode("play")
         self.mode("rec")
         for prop, wanted, label in settings:
-            self.ensure(prop, wanted, label, quiet)
+            if prop == "expcomp":
+                self.brighten(wanted, quiet)
+            else:
+                self.ensure(prop, wanted, label, quiet)
         if method.endswith("+view"):
             self.start_view()
 
@@ -935,9 +975,10 @@ def exposure(args):
     """The settings to apply: the preset, with anything given on the command line on top."""
     kind = getattr(args, "kind", "lights")
     if kind == "flats":
-        # In A the camera meters the scene to a mid grey, which is just what a flat needs.
+        # In A the camera finds the shutter speed itself, whatever the light.
         return [("takemode", "A", "mode"), BASE[1], ("isospeedvalue", str(FLAT_ISO), "ISO")] + \
-               ([("focalvalue", args.aperture, "aperture")] if args.aperture else [])
+               ([("focalvalue", args.aperture, "aperture")] if args.aperture else []) + \
+               [("expcomp", FLAT_STOPS, "exposure compensation")]
     if kind == "bias":
         return BASE + [("shutspeedvalue", "8000", "shutter"), ("isospeedvalue", str(FLAT_ISO), "ISO")]
     settings = BASE + [("shutspeedvalue", f'{args.seconds:g}"', "shutter")]
@@ -1227,6 +1268,8 @@ def take(cam, args, ready=False):
     finally:
         if preview:
             preview.finish()
+        if kind == "flats":
+            cam.stop_brightening()
 
     cam.stop_view()
     time.sleep(2)

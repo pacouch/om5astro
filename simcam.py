@@ -187,10 +187,11 @@ class SimCamera(ThreadingHTTPServer):
 
     def __init__(self, port=0, lights=10 ** 6, size=(64, 48), rate=20.0,
                  refuse_mode_a=False, vanish_at=0, vanish_for=6, break_download=False,
-                 autofocus=False, midnight_at=0, aims=((RA, DEC),)):
+                 autofocus=False, midnight_at=0, aims=((RA, DEC),), refuse_brighter=False):
         super().__init__(("127.0.0.1", port), Handler)
         self.lights, self.size, self.rate = lights, size, rate
         self.refuse_mode_a = refuse_mode_a     # as it might with the dial on M
+        self.refuse_brighter = refuse_brighter
         self.vanish_at, self.vanish_for = vanish_at, vanish_for    # drop the link after this frame
         self.break_download = break_download   # drop the link halfway through the first download
         self.autofocus = autofocus             # won't shoot with the lens cap on
@@ -212,6 +213,7 @@ class SimCamera(ThreadingHTTPServer):
             "shutspeedvalue": ["125", "getset", shutter],
             "isospeedvalue": ["Auto", "getset", "Auto 64 100 200 400 800 1600 3200 6400 12800 25600".split()],
             "focalvalue": ["5.6", "getset", "2.0 2.8 4.0 5.6 8.0".split()],
+            "expcomp": ["0.0", "getset", [f"{n / 3:+.1f}" if n else "0.0" for n in range(-15, 16)]],     # a guess
             "noisereduction": ["off", "get", ["off", "on", "auto"]]}
         threading.Thread(target=self.serve_forever, daemon=True).start()
 
@@ -228,6 +230,10 @@ class SimCamera(ThreadingHTTPServer):
         if not isinstance(sys.exc_info()[1], ConnectionError):
             super().handle_error(request, client)
 
+    def setting(self, name):
+        """[value, can it be changed, choices]. In M the real camera has no exposure compensation but 0.0."""
+        return ["0.0", "getset", ["0.0"]] if name == "expcomp" and self.settings["takemode"][0] == "M" else self.settings[name]
+
     def kinds(self):
         return [kind for _, kind, _ in self.shots]
 
@@ -242,7 +248,7 @@ class SimCamera(ThreadingHTTPServer):
 
     def shoot(self):
         """Take a picture. Returns False if the link should drop instead of answering."""
-        now = {name: s[0] for name, s in self.settings.items()}
+        now = {name: self.setting(name)[0] for name in self.settings}
         kind, seconds = self.aimed()
         self.long += kind in ("lights", "darks")
         self.exposing = True
@@ -296,8 +302,8 @@ class Handler(BaseHTTPRequestHandler):
         if path != "/set_camprop.cgi" or name not in cam.settings:
             cam.unknown.append(self.path)
             return self.refuse(1004)
-        if cam.mode != "rec" or cam.settings[name][1] != "getset" or value not in cam.settings[name][2] \
-                or name == "takemode" and value == "A" and cam.refuse_mode_a:
+        if cam.mode != "rec" or cam.setting(name)[1] != "getset" or value not in cam.setting(name)[2] \
+                or name == "takemode" and value == "A" and cam.refuse_mode_a or name == "expcomp" and cam.refuse_brighter:
             return self.refuse(1001)
         cam.settings[name][0] = value
         cam.changed.append((name, value))
@@ -331,7 +337,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.answer("<desclist>" + "".join(
                 f"<desc><propname>{name}</propname><attribute>{can}</attribute><value>{value}</value>"
                 f"<enum>{' '.join(choices)}</enum></desc>"
-                for name, (value, can, choices) in cam.settings.items()) + "</desclist>")
+                for name, (value, can, choices) in ((n, cam.setting(n)) for n in cam.settings)) + "</desclist>")
         if path == "/exec_takemisc.cgi" and q.get("com") in ("startliveview", "stopliveview"):
             cam.view = q["com"] == "startliveview"
             return self.answer()

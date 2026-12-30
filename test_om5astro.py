@@ -129,6 +129,7 @@ class Shooting(Case):
         card = self.tmp / "card"               # as when the photos are kept on an SD card
         card.mkdir()
         self.photos.symlink_to(card)
+        self.cam.settings["expcomp"][0] = "-0.3"               # as you might leave it for ordinary pictures
         self.astro("run", "--seconds", 1, "--iso", 1600, "--aperture", "4", "--frames", 2, "--darks", 2,
                    "--flats", 2, "--bias", 2, *QUICK, typed="\n" * 4)
         self.assertEqual(self.cam.kinds(), ["lights"] * 2 + ["darks"] * 2 + ["bias"] * 2 + ["flats"] * 2)
@@ -136,9 +137,26 @@ class Shooting(Case):
             self.assertEqual((had["drivemode"], had["focalvalue"]), ("normal", "4.0"), name)
             self.assertEqual(had["isospeedvalue"], "1600" if kind in ("lights", "darks") else "200", name)
             self.assertEqual(had["takemode"], "A" if kind == "flats" else "M", name)
+            self.assertEqual(had["expcomp"], "+2.0" if kind == "flats" else "0.0", name)
             if kind != "flats":
                 self.assertEqual(had["shutspeedvalue"], "8000" if kind == "bias" else '1"', name)
+        self.assertEqual(self.cam.settings["expcomp"][0], "-0.3", "ordinary pictures would come out brighter")
         self.check_files(self.session())
+
+    def test_flats_after_a_run_that_was_cut_short(self):
+        self.camera(lights=0)
+        self.cam.settings["expcomp"][0] = "+2.0"
+        self.astro("shoot", "--flats", "--out", self.tmp / "sky", "--frames", 1, *QUICK, typed="\n")
+        self.assertEqual([had["expcomp"] for _, _, had in self.cam.shots], ["+2.0"])
+        self.assertEqual(self.cam.settings["expcomp"][0], "0.0")
+
+    def test_flats_that_cannot_be_brighter(self):
+        self.camera(refuse_brighter=True)
+        said = self.astro("shoot", "--flats", "--out", self.tmp / "sky", "--frames", 2, *QUICK, typed="\n")
+        self.assertEqual(said.count("These flats will be dim"), 1, said)
+        self.assertNotIn("Couldn't put", said)
+        self.assertEqual([(kind, had["expcomp"]) for _, kind, had in self.cam.shots], [("flats", "0.0")] * 2)
+        self.check_files(self.tmp / "sky")
 
     def test_resume_after_the_script_is_killed(self):
         self.camera(lights=4)
@@ -408,6 +426,22 @@ class Pieces(Case):
             self.assertEqual(om5astro.dial_turns((359, 0), (1, 0)), ["Dials:    pan 0.44 turns clockwise, tilt 0.00 turns"])
             self.assertEqual(om5astro.dial_turns(cygnus, cygnus), [])
             self.assertIn("by hand", om5astro.dial_turns((0, 0), (20, 0))[0])
+
+    def test_how_much_brighter_to_make_flats(self):
+        def picked(offered, current="0.0"):
+            cam = om5astro.Camera("127.0.0.1:9")
+            asked = []
+            with unittest.mock.patch.object(cam, "properties", return_value={"expcomp": (True, current, offered.split())}), \
+                    unittest.mock.patch.object(cam, "ensure", side_effect=lambda prop, wanted, *_: asked.append(wanted)):
+                cam.brighten(2.0, quiet=True)
+            return asked, cam.usual_brightness
+
+        self.assertEqual(picked("-2.0 -1.0 0.0 +1.0 +2.0 +3.0"), (["+2.0"], "0.0"))
+        self.assertEqual(picked("-3 -2 -1 0 1 2 3", "-1"), (["2"], "-1"))
+        self.assertEqual(picked("-1.0 -0.5 0.0 0.5 1.0"), (["1.0"], "0.0"))        # as near as it goes
+        self.assertEqual(picked("0.0"), ([], None))
+        self.assertEqual(picked("-1.0 0.0"), ([], None))
+        self.assertEqual(picked("dark bright"), ([], None))
 
     def test_gaps_in_a_drizzle(self):
         def gaps(*shifts):

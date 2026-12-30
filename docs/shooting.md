@@ -11,7 +11,7 @@ The script waits for you before each stage. Press Enter to start, `s` to skip or
 1. **Lights:** aim and focus by hand, with the lens cap off.
 2. **Darks:** lens cap on, without touching the focus.
 3. **Bias:** lens cap still on. Later sessions can reuse these.
-4. **Flats:** cover the lens with something plain and evenly lit, such as a white T-shirt facing the sky. Don't touch the focus or aperture.
+4. **Flats:** cover the lens with something plain and evenly lit, such as a white T-shirt facing the sky. Don't touch the focus or aperture. The script asks for them about 4 times brighter than the camera would choose, which makes them less grainy.
 5. **Downloads:** keep the camera on and nearby until the rest have arrived.
 6. **Stacking**, if you gave `--stack`.
 
