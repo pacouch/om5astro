@@ -2053,6 +2053,23 @@ def siril_steps(out, work, script, steps, log="w"):
     return said.stdout
 
 
+def make_picture(out, work, name, picture):
+    """Brighten a finished stack into a JPEG to look at. The stack itself isn't changed.
+
+    Sky glow is uneven and mostly green, so that is taken out first. It is only for looks, so do without if it fails.
+    """
+    for even_sky in (["subsky 1 -samples=20", "rmgreen"], []):
+        try:
+            siril_steps(out, work, work / "picture.ssf",
+                        ["requires 1.2.0", "set16bits", f"load {name}", *even_sky, "autostretch",
+                         f"savejpg {picture} 95", "close"], log="a")
+            return
+        except CameraError:
+            if not even_sky:
+                raise
+            print(f"  Siril couldn't even out the sky, so {picture}.jpg may have a green tint")
+
+
 def cmd_stack(cam, args):
     out = args.folder.resolve()
     lights = sorted(p for p in out.glob("lights/*") if p.suffix.upper() == RAW)
@@ -2096,8 +2113,7 @@ def cmd_stack(cam, args):
     # To drizzle, the colours have to stay in their mosaic.
     steps += ["cd lights", "convert light -out=../process", "cd ../process",
               f"calibrate light{fix}{' -cfa' if fix else ''}{'' if drizzle else ' -debayer'}"]
-    finish = [f"stack r_pp_light rej 3 3 -norm=addscale -fastnorm -output_norm -out=../{name}",
-              "cd ..", f"load {name}", "autostretch", f"savejpg {picture} 95", "close"]
+    finish = [f"stack r_pp_light rej 3 3 -norm=addscale -fastnorm -output_norm -out=../{name}", "close"]
     work = out / "process"                     # only ever holds Siril's temporary files
     if work.exists():
         shutil.rmtree(work)
@@ -2126,6 +2142,7 @@ def cmd_stack(cam, args):
                      f"seqapplyreg pp_light -drizzle -scale={DRIZZLE} -pixfrac=1.0 -kernel=square", *finish], log="a")
     else:
         said = siril_steps(out, work, out / "stack.ssf", steps + ["register pp_light", *finish])
+    make_picture(out, work, name, picture)
     for line in said.splitlines():
         if "registered." in line:
             print(" ", line.replace("log: ", ""))

@@ -443,6 +443,21 @@ class Pieces(Case):
         self.assertEqual(picked("-1.0 0.0"), ([], None))
         self.assertEqual(picked("dark bright"), ([], None))
 
+    def test_picture_when_the_sky_cannot_be_evened_out(self):
+        ran = []
+
+        def siril(out, work, script, steps, log):
+            ran.append(steps)
+            if fails(steps):
+                raise om5astro.CameraError("Siril failed")
+        fails = lambda steps: "rmgreen" in steps
+        with unittest.mock.patch.object(om5astro, "siril_steps", siril), unittest.mock.patch("builtins.print") as said:
+            om5astro.make_picture(self.tmp, self.tmp, "result", "preview")
+            self.assertEqual(ran[1], ["requires 1.2.0", "set16bits", "load result", "autostretch", "savejpg preview 95", "close"])
+            self.assertIn("couldn't even out the sky", said.call_args[0][0])
+            fails = lambda steps: True
+            self.assertRaises(om5astro.CameraError, om5astro.make_picture, self.tmp, self.tmp, "result", "preview")
+
     def test_gaps_in_a_drizzle(self):
         def gaps(*shifts):
             return om5astro.gaps([[1, 0, x, 0, 1, y, 0, 0, 1] for x, y in shifts], (5240, 3912))
@@ -521,7 +536,7 @@ class Pieces(Case):
 # ---- Siril -----------------------------------------------------------------
 
 def read_fits(path, layer=1):
-    """(width, height, the pixels of one colour) of a 16-bit colour FITS file. 0 is red, 1 green and 2 blue."""
+    """(width, height, the pixels of one colour) of an 8 or 16-bit colour FITS file. 0 is red, 1 green and 2 blue."""
     data = path.read_bytes()
     head, at = {}, 0
     while "END" not in head:
@@ -529,11 +544,12 @@ def read_fits(path, layer=1):
             line = data[i:i + 80].decode("latin-1")
             head[line[:8].strip()] = line[10:].split("/")[0].strip()
         at += 2880
-    if head["BITPIX"] != "16" or head["NAXIS"] != "3":
+    if head["BITPIX"] not in ("8", "16") or head["NAXIS"] != "3":
         raise ValueError(f"unexpected FITS: BITPIX {head['BITPIX']}, NAXIS {head['NAXIS']}")
     w, h = int(head["NAXIS1"]), int(head["NAXIS2"])
-    start = at + w * h * 2 * layer
-    return w, h, struct.unpack(f">{w * h}h", data[start:start + w * h * 2])
+    size = w * h * int(head["BITPIX"]) // 8
+    start = at + size * layer
+    return w, h, struct.unpack(f">{w * h}{'B' if head['BITPIX'] == '8' else 'h'}", data[start:start + size])
 
 
 @unittest.skipUnless(om5astro.siril_command(), "Siril isn't installed")
@@ -601,6 +617,34 @@ class Siril(Case):
         hot = sum(1 for y in range(20, h - 20) for x in range(20, w - 20)
                   if green[(h - 1 - y) * w + x] > sky + 10 * grain and not near[y * w + x])
         self.assertLess(hot, 100, "there are still hot pixels")
+
+    def test_sky_glow(self):
+        """It is taken out of the picture to look at, but left in the stack to edit."""
+        folder = self.fill(flats=3, bias=3)
+        for n in range(3):
+            (folder / "lights" / f"P101{n:04d}.ORF").write_bytes(simcam.picture("lights", n, BIG, glow=60))
+        self.assertNotIn("couldn't even out", self.astro("stack"))
+        script = self.tmp / "look.ssf"
+        script.write_text("requires 1.2.0\nload preview.jpg\nsave look\nclose\n")
+        subprocess.run(om5astro.siril_run(folder, self.tmp, script), stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+
+        def corners(name):
+            """[red, green, blue] at the top left, and at the bottom right."""
+            found = [], []
+            for layer in range(3):
+                w, h, light = read_fits(folder / name, layer)
+                for spot, x, y in zip(found, (60, w - 60), (h - 60, 60)):              # rows start at the bottom
+                    spot.append(statistics.mean(sorted(light[r * w + c] for r in range(y - 30, y + 30)
+                                                       for c in range(x - 30, x + 30))[600:-600]))
+            return found
+        dark, bright = corners("result.fit")
+        self.assertGreater(bright[1] - dark[1], 30, "the stack should be left as it is")
+        dark, bright = corners("look.fit")
+        for a, b in zip(dark, bright):
+            self.assertLess(abs(a - b), 0.08 * a, f"the glow is still there: {dark}, {bright}")
+        for red, green, blue in (dark, bright):
+            self.assertLess(green, 1.04 * (red + blue) / 2, "it is still green")
 
     def test_drizzle(self):
         """Twelve lights, shifted so that between them the red and blue pixels cover everything."""

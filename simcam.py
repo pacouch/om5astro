@@ -117,11 +117,16 @@ def background(kind, size):
     return out
 
 
-def picture(kind, n, size, when=None, comet=False, cloud=False, aim=(RA, DEC), slip=None, blur=1.5):
-    """Frame number n, as the bytes of a raw file. slip is how many pixels it is shifted by, and blur the size of its stars."""
+def picture(kind, n, size, when=None, comet=False, cloud=False, aim=(RA, DEC), slip=None, blur=1.5, glow=0):
+    """Frame number n, as the bytes of a raw file. slip is how many pixels it is shifted by, and blur the size of its stars.
+
+    glow is how much brighter the sky is at the bottom right than at the top left, as near a town.
+    """
     when = when or datetime.now()
     w, h = size
     out = background(kind, size)[:]
+    if glow and kind == "lights":
+        out = array("H", (v + int(glow * g * (i % w / w + i // w / h) / 2) for i, (v, g) in enumerate(zip(out, glass(size)))))
     if kind == "lights" and not cloud:
         through = glass(size)
         slip = slip or (SLIP[0] * (n // 5), SLIP[1] * (n // 5))

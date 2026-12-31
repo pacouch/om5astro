@@ -14,6 +14,16 @@ astro stack --session orion
 
 You get `preview.jpg` to look at and `result.fit` to edit in Siril.
 
+Sky glow is taken out of `preview.jpg`, as light pollution often leaves a green tint that is stronger on one side. `result.fit` is left as it is. To do the same to it, open it in Siril and type these in the command box, one at a time:
+
+```
+subsky 1 -samples=20
+rmgreen
+autostretch
+```
+
+Save it under another name to keep the original.
+
 Siril combines the darks, bias and flats, corrects each light with them, lines the lights up on their stars, and combines them. Satellite trails and other odd pixels are left out.
 
 - It needs at least 3 lights. Darks or flats are left out if there are fewer than 3.
